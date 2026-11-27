@@ -1,0 +1,19 @@
+# Локальное окружение и секреты
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Секреты и рабочие настройки конкретной команды
+.env
+config.env
+team_profile.json
+
+# База данных, логи, PID и состояния
+var/
+backups/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log

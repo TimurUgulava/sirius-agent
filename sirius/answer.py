@@ -1,0 +1,303 @@
+"""Мозг Сириуса (`Brain`): единый шаг подготовки, ответы со стримингом и источники."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+import json
+import logging
+import re
+from zoneinfo import ZoneInfo
+
+from . import fmt, help_card, llm as llm_mod, modes as modes_mod, outbox, prompts
+from .config import Config
+
+log = logging.getLogger("sirius.answer")
+
+_HELP_RE = re.compile(r"^\s*(?:что\s+ты\s+умеешь|помощь|справка|команды)\??\s*$", re.I)
+_SOURCES_RE = re.compile(
+    r"\b(?:откуда\s+(?:ты\s+)?(?:это\s+)?(?:взял|знаешь)|какие\s+источник|покажи\s+источник|на\s+чём\s+основан)\b",
+    re.I,
+)
+_BOARD_HINT_RE = re.compile(
+    r"\b(?:на\s+доск[еу]|мои\s+задач|что\s+у\s+меня\s+на\s+сегодня|просроч|карточк|дедлайн|закр(?:ой|ыть)\s+задач|поставь\s+срок|заведи\s+задач)\b",
+    re.I,
+)
+_ACTIONS_RE = re.compile(r"\n*ACTIONS:\s*(\[.*\])\s*$", re.S)
+
+
+@dataclass
+class Plan:
+    route: str
+    terms: list[str]
+    depth: str = "fast"
+    listing: bool = False
+
+
+def wants_sources(text: str) -> bool:
+    return bool(_SOURCES_RE.search(text or ""))
+
+
+def format_sources_reply(record: dict) -> str:
+    sources = record.get("sources") or []
+    if not sources:
+        return "Для этого ответа в журнале не осталось отдельных первоисточников (это был общий разговор или прямой срез)."
+    lines = ["**Откуда я это взял**", ""]
+    for s in sources[:12]:
+        kind = s.get("kind")
+        if kind == "wiki":
+            lines.append(f"▪ Вики: `{s.get('ref')}` (обновлено {s.get('ts', '?')[:10]})")
+        elif kind == "tr":
+            lines.append(f"▪ Созвон: **{s.get('author', 'Встреча')}** ({s.get('ts', '?')[:10]})")
+        elif kind == "msg":
+            lines.append(f"▪ Сообщение в чате: **{s.get('author', '?')}** ({s.get('ts', '?')[:16].replace('T', ' ')})")
+        elif kind == "board":
+            lines.append(f"▪ Доска задач: **{s.get('title', 'актуальный снимок')}**")
+    return "\n".join(lines)
+
+
+class Brain:
+    def __init__(self, cfg: Config, store, llm: llm_mod.LLM, wiki, board, modes: modes_mod.Modes):
+        self.cfg = cfg
+        self.store = store
+        self.llm = llm
+        self.wiki = wiki
+        self.board = board
+        self.modes = modes
+
+    def _today(self) -> date:
+        return datetime.now(ZoneInfo(self.cfg.timezone)).date()
+
+    async def _prepare(self, question: str, asker: str, chat_id: int) -> Plan:
+        forced = "board" if (self.board.is_configured() and _BOARD_HINT_RE.search(question)) else None
+        if not self.llm.available:
+            return Plan(route=forced or ("board" if self.board.is_configured() else "memory"), terms=[])
+
+        recent_rows = self.store.recent_messages(chat_id, limit=6)
+        recent = "\n".join(f"{r['user']}: {r['text'][:160]}" for r in recent_rows) or "нет"
+        people = [p["name"] for p in self.store.list_people() if p.get("name")]
+
+        prompt = prompts.PREP_PROMPT.format(
+            today=self._today().isoformat(),
+            asker=asker,
+            has_board=str(self.board.is_configured()).lower(),
+            team_names=", ".join(people[:25]) or "неизвестно",
+            recent=recent,
+            question=question,
+        )
+        try:
+            with llm_mod.purpose("prep"):
+                raw = await self.llm.run(prompt, task_class="prep", timeout=40)
+            m = re.search(r"\{.*\}", raw, flags=re.S)
+            data = json.loads(m.group(0) if m else raw)
+            route = forced or str(data.get("route") or "memory").strip().lower()
+            if route not in ("board", "memory", "chat"):
+                route = "memory"
+            if route == "board" and not self.board.is_configured():
+                route = "memory"
+            terms = list(dict.fromkeys([*(data.get("terms") or []), *(data.get("alt_terms") or []), *(data.get("entities") or [])]))
+            return Plan(
+                route=route,
+                terms=[str(t) for t in terms[:14]],
+                depth="deep" if data.get("depth") == "deep" else "fast",
+                listing=bool(data.get("listing")),
+            )
+        except Exception as e:
+            log.info("Фолбэк подготовки вопроса: %s", e)
+            return Plan(route=forced or "memory", terms=[])
+
+    async def answer(
+        self,
+        *,
+        message,
+        question: str,
+        asker_name: str,
+        is_owner: bool,
+        out: outbox.Outbox,
+        offer_actions_cb=None,
+    ) -> None:
+        chat_id = message.chat.id
+        is_private = message.chat.type == "private"
+        sees_closed = is_owner and is_private
+
+        if _HELP_RE.match(question):
+            txt = help_card.owner_help(self.cfg) if sees_closed else help_card.team_help(self.cfg)
+            await out.to("help").deliver_markdown(chat_id, txt, reply_to_message_id=message.message_id)
+            return
+
+        if not self.llm.available:
+            await out.to("qa").reply(
+                message,
+                "Ключ модели (<code>DEEPSEEK_API_KEY</code>) ещё не подключён. "
+                "Добавь его через онбординг в чате агента или в <code>.env</code>.",
+            )
+            return
+
+        if not is_owner and self.cfg.llm_daily_limit > 0:
+            used_today = self.store.user_questions_today(message.from_user.id)
+            if used_today >= self.cfg.llm_daily_limit:
+                await out.to("qa").reply(
+                    message,
+                    f"Дневной лимит обращений к модели ({self.cfg.llm_daily_limit}) исчерпан — завтра счётчик обнулится.",
+                )
+                return
+
+        placeholder = await out.to("qa").reply(message, "🧠 Секунду…")
+        plan = await self._prepare(question, asker_name, chat_id)
+        persona = prompts.build_persona(self.cfg.profile, is_owner=is_owner, asker_name=asker_name)
+        used_sources: list[dict] = []
+        pending_actions: list[dict] = []
+
+        try:
+            if plan.route == "chat":
+                recent_rows = self.store.recent_messages(chat_id, limit=8)
+                recent_txt = "\n".join(f"{r['user']}: {r['text'][:200]}" for r in recent_rows)
+                prompt = prompts.CHITCHAT_PROMPT.format(
+                    persona=persona, question=question, asker=asker_name, chat=recent_txt or "пусто"
+                )
+                with llm_mod.purpose("qa:chat"):
+                    reply_md = await self.llm.run(prompt, task_class="chitchat", timeout=60)
+                if placeholder:
+                    await out.to("qa").edit(placeholder, fmt.to_html(reply_md))
+                else:
+                    await out.to("qa").reply(message, fmt.to_html(reply_md))
+                self.store.log_event("qa", str(message.from_user.id), True, detail="chat")
+                return
+
+            if plan.route == "board":
+                snap = await self._load_board_snapshot()
+                board_txt = self.board.format_context(snap, self._today(), query=question, terms=plan.terms)
+                used_sources.append({"kind": "board", "title": snap.board_title})
+                hits = self.store.search_memory(question, plan.terms, sees_closed=sees_closed, limit=6)
+                mem_txt = self._format_hits(hits, used_sources)
+                recent_rows = self.store.recent_messages(chat_id, limit=8)
+                chat_txt = "\n".join(f"{r['user']}: {r['text'][:220]}" for r in recent_rows)
+                prompt = prompts.BOARD_QA_PROMPT.format(
+                    persona=persona,
+                    format_note=prompts.FORMAT_NOTE,
+                    today=self._today().isoformat(),
+                    board=board_txt,
+                    chat=chat_txt or "нет",
+                    memory=mem_txt or "нет",
+                    asker=asker_name,
+                    question=question,
+                )
+                task_cls = "qa_deep" if plan.depth == "deep" else "qa_fast"
+                with llm_mod.purpose("qa:board"):
+                    raw_reply = await self._generate_with_stream(
+                        prompt, task_cls, out, placeholder, is_group=not is_private, allow_stream=False
+                    )
+                m_act = _ACTIONS_RE.search(raw_reply)
+                reply_md = raw_reply
+                if m_act:
+                    reply_md = raw_reply[:m_act.start()].strip()
+                    try:
+                        parsed = json.loads(m_act.group(1))
+                        if isinstance(parsed, list):
+                            pending_actions = [a for a in parsed if isinstance(a, dict)]
+                    except ValueError:
+                        pass
+            else:
+                hits = self.store.search_memory(question, plan.terms, sees_closed=sees_closed, limit=16)
+                graph_nodes = self.store.find_graph_nodes(question, sees_closed=sees_closed)
+                wiki_chunks: list[str] = []
+                # Страница правил команды всегда доступна при вопросах о процессах
+                rules_body = self.wiki.read_page("процессы/правила-команды.md")
+                if rules_body and any(w in question.lower() for w in ("принято", "правил", "регламент", "манифест", "процесс")):
+                    wiki_chunks.append(f"[процессы/правила-команды.md]\n{rules_body[:2500]}")
+                    used_sources.append({"kind": "wiki", "ref": "процессы/правила-команды.md", "ts": ""})
+
+                for node in graph_nodes[:3]:
+                    page_body = self.wiki.read_page(node["rel_path"])
+                    if page_body:
+                        neigh = ", ".join(n["dst_slug"] for n in node.get("neighbors", [])[:6])
+                        wiki_chunks.append(f"[{node['rel_path']} · связи: {neigh or 'нет'}]\n{page_body[:3500]}")
+                        used_sources.append({"kind": "wiki", "ref": node["rel_path"], "ts": node.get("updated", "")})
+
+                frag_txt = self._format_hits(hits, used_sources, wiki_out=wiki_chunks)
+                prompt = prompts.MEMORY_QA_PROMPT.format(
+                    persona=persona,
+                    format_note=prompts.FORMAT_NOTE,
+                    list_note=prompts.LIST_MODE_NOTE if plan.listing else "",
+                    today=self._today().isoformat(),
+                    asker=asker_name,
+                    question=question,
+                    wiki="\n\n".join(wiki_chunks) or "нет подходящих страниц вики",
+                    fragments=frag_txt or "нет совпадений в переписке и созвонах",
+                )
+                task_cls = "qa_deep" if (plan.depth == "deep" or plan.listing) else "qa_fast"
+                with llm_mod.purpose("qa:memory"):
+                    reply_md = await self._generate_with_stream(
+                        prompt, task_cls, out, placeholder,
+                        is_group=not is_private,
+                        allow_stream=(self.modes.get("fast_answer") == modes_mod.ON),
+                    )
+
+            with outbox.capture() as sent_ids:
+                stream_fin = outbox.AnswerStream(out, "qa", placeholder, is_group=not is_private)
+                await stream_fin.finish(reply_md)
+
+            target_msg_id = sent_ids[-1] if sent_ids else (placeholder.message_id if placeholder else 0)
+            if target_msg_id:
+                self.store.save_reply_sources(chat_id, target_msg_id, plan.route, question, used_sources)
+
+            if pending_actions and callable(offer_actions_cb):
+                await offer_actions_cb(message, pending_actions)
+
+            self.store.log_event("qa", str(message.from_user.id), True, detail=plan.route)
+        except Exception as e:
+            log.exception("Ошибка ответа на вопрос")
+            self.store.log_event("qa", str(message.from_user.id), False, detail=str(e)[:200])
+            err_text = f"Не удалось собрать ответ: {fmt.to_html(str(e)[:220])}"
+            if placeholder:
+                await out.to("qa").edit(placeholder, err_text)
+            else:
+                await out.to("qa").reply(message, err_text)
+
+    async def _load_board_snapshot(self):
+        import asyncio
+        if self.modes.get("board_live") != modes_mod.OFF:
+            cached = self.store.get_board_cache(max_age_sec=600)
+            if cached:
+                snap = self.board.deserialize_snapshot(cached)
+                if snap is not None:
+                    return snap
+        snap = await asyncio.to_thread(self.board.load_snapshot, self._today())
+        self.store.set_board_cache(self.board.serialize_snapshot(snap))
+        return snap
+
+    async def _generate_with_stream(self, prompt: str, task_cls: str, out: outbox.Outbox,
+                                    placeholder, *, is_group: bool, allow_stream: bool) -> str:
+        if not allow_stream or placeholder is None:
+            return await self.llm.run(prompt, task_class=task_cls, timeout=180)
+        streamer = outbox.AnswerStream(out, "qa", placeholder, is_group=is_group)
+        try:
+            return await self.llm.run_stream(
+                prompt, task_class=task_cls, timeout=180, on_text=streamer.push
+            )
+        except llm_mod.StreamBroken:
+            return await self.llm.run(prompt, task_class=task_cls, timeout=180)
+
+    @staticmethod
+    def _format_hits(hits: list[dict], used_sources: list[dict],
+                     wiki_out: list[str] | None = None) -> str:
+        frags: list[str] = []
+        seen_refs = {s.get("ref") for s in used_sources if s.get("ref")}
+        for h in hits:
+            ref = h.get("ref") or ""
+            if ref in seen_refs:
+                continue
+            seen_refs.add(ref)
+            src = h.get("src")
+            body = (h.get("body") or "").strip()
+            ts = (h.get("ts") or "")[:16].replace("T", " ")
+            author = h.get("author") or "?"
+            if src == "wiki" and wiki_out is not None:
+                wiki_out.append(f"[{ref} · {ts[:10]}]\n{body[:3000]}")
+                used_sources.append({"kind": "wiki", "ref": ref.replace("wiki:", ""), "ts": ts})
+            elif src == "tr":
+                frags.append(f"[Созвон «{author}» · {ts[:10]}]\n{body[:2500]}")
+                used_sources.append({"kind": "tr", "author": author, "ts": ts, "ref": ref})
+            else:
+                frags.append(f"[Чат · {ts} · {author}] {body[:800]}")
+                used_sources.append({"kind": "msg", "author": author, "ts": ts, "ref": ref})
+        return "\n\n".join(frags)

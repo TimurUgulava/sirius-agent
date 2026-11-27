@@ -1,0 +1,17 @@
+[Unit]
+Description=Sirius Team AI Assistant (Telegram Bot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sirius
+Group=sirius
+WorkingDirectory=/home/sirius/sirius-agent
+EnvironmentFile=/home/sirius/sirius-agent/.env
+ExecStart=/home/sirius/sirius-agent/.venv/bin/python /home/sirius/sirius-agent/bot/main.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
