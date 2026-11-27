@@ -1252,6 +1252,7 @@ async def main() -> None:
     dp.include_router(router)
 
     me = await rt.bot.get_me()
+    await rt.bot.delete_webhook(drop_pending_updates=False)
     sched = setup_scheduler(rt)
     sched.start()
     log.info("Запущен @%s (v%s) · команда=%s · доска=%s", me.username, __version__, cfg.profile.team_name, cfg.board_provider)

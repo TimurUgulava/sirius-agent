@@ -17,10 +17,10 @@ if str(PROJECT_DIR) not in sys.path:
 
 def _find_python() -> str:
     for cand in (
-        shutil.which("python3.13"),
-        shutil.which("python3.12"),
-        shutil.which("python3.11"),
         "/opt/homebrew/bin/python3.12",
+        shutil.which("python3.12"),
+        shutil.which("python3.13"),
+        shutil.which("python3.11"),
         "/opt/homebrew/bin/python3",
         sys.executable,
     ):

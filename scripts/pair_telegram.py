@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """Автопривязка владельца и главного чата команды в Telegram без поиска числовых ID.
 
-Использование:
-  1) Шаг генерации ссылки привязки владельца:
-     python3 scripts/pair_telegram.py --prepare-owner
-     (печатает пин-код и прямую ссылку https://t.me/<bot>?start=SIRIUS-XXXX)
-
-  2) Ожидание сообщения от владельца в личке:
-     python3 scripts/pair_telegram.py --wait-owner --pin SIRIUS-XXXX --timeout 90
-
-  3) Ожидание добавления бота в главный чат команды (или сообщения в группе):
-     python3 scripts/pair_telegram.py --wait-team --timeout 120
+Работает пошагово (дружелюбно к диалоговым агентам Codex / Antigravity / Claude Code):
+  1) --prepare-owner : сбрасывает webhook, запоминает текущий offset очереди и выдаёт
+                       ссылку https://t.me/<bot>?start=SIRIUS-XXXX
+  2) --wait-owner    : читает события начиная с сохранённого offset (мгновенно ловит
+                       уже отправленный /start или ждёт до --timeout секунд)
+  3) --prepare-team  : запоминает текущий offset перед добавлением бота в группу
+  4) --wait-team     : читает события с сохранённого offset и записывает TEAM_CHAT_ID
 """
 from __future__ import annotations
 
@@ -30,7 +27,7 @@ if str(PROJECT_DIR) not in sys.path:
 from sirius import config, store as store_mod, team_profile
 
 
-def _tg_call(token: str, method: str, params: dict | None = None) -> dict:
+def _tg_call(token: str, method: str, params: dict | None = None) -> object:
     url = f"https://api.telegram.org/bot{token}/{method}"
     data = urllib.parse.urlencode(params).encode("utf-8") if params else None
     with urllib.request.urlopen(url, data=data, timeout=35) as r:
@@ -40,11 +37,21 @@ def _tg_call(token: str, method: str, params: dict | None = None) -> dict:
     return body["result"]
 
 
+def _snapshot_offset(token: str) -> int:
+    _tg_call(token, "deleteWebhook", {"drop_pending_updates": "false"})
+    updates = _tg_call(token, "getUpdates", {"timeout": 0})
+    assert isinstance(updates, list)
+    return (updates[-1]["update_id"] + 1) if updates else 0
+
+
 def prepare_owner(cfg: config.Config) -> int:
     me = _tg_call(cfg.tg_bot_token, "getMe")
+    assert isinstance(me, dict)
+    offset = _snapshot_offset(cfg.tg_bot_token)
     pin = f"SIRIUS-{secrets.randbelow(9000) + 1000}"
     st = store_mod.Store(cfg.db_path)
     st.kv_set("pair:pin", pin)
+    st.kv_set("pair:owner_offset", str(offset))
     st.close()
     username = me.get("username") or ""
     print(json.dumps({
@@ -60,16 +67,17 @@ def prepare_owner(cfg: config.Config) -> int:
 def wait_owner(cfg: config.Config, pin: str | None, timeout_sec: int) -> int:
     st = store_mod.Store(cfg.db_path)
     expected = (pin or st.kv_get("pair:pin") or "").strip()
+    saved_offset = st.kv_get("pair:owner_offset")
     st.close()
 
-    # Считываем хвост очереди, чтобы не подцепить старое событие
-    updates = _tg_call(cfg.tg_bot_token, "getUpdates", {"timeout": 1})
-    offset = (updates[-1]["update_id"] + 1) if updates else 0
+    offset = int(saved_offset) if (saved_offset and saved_offset.isdigit()) else 0
+    deadline = time.monotonic() + max(2, timeout_sec)
 
-    deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
-        wait = min(20, max(1, int(deadline - time.monotonic())))
+        # На первой итерации короткий timeout=1, чтобы мгновенно вернуть уже нажатый /start
+        wait = 1 if offset and (deadline - time.monotonic() > timeout_sec - 1.5) else min(15, max(1, int(deadline - time.monotonic())))
         batch = _tg_call(cfg.tg_bot_token, "getUpdates", {"offset": offset, "timeout": wait})
+        assert isinstance(batch, list)
         for upd in batch:
             offset = upd["update_id"] + 1
             msg = upd.get("message") or {}
@@ -78,7 +86,7 @@ def wait_owner(cfg: config.Config, pin: str | None, timeout_sec: int) -> int:
             text = (msg.get("text") or "").strip()
             if chat.get("type") != "private" or not user.get("id"):
                 continue
-            if expected and expected not in text and text != "/start":
+            if expected and expected not in text and not text.startswith("/start"):
                 continue
 
             uid = int(user["id"])
@@ -93,6 +101,7 @@ def wait_owner(cfg: config.Config, pin: str | None, timeout_sec: int) -> int:
 
             st = store_mod.Store(cfg.db_path)
             st.kv_set("pair:pin", "")
+            st.kv_set("pair:team_offset", str(offset))
             st.touch_person(uid, user.get("username"), full_name, private_ok=True)
             st.close()
 
@@ -100,7 +109,6 @@ def wait_owner(cfg: config.Config, pin: str | None, timeout_sec: int) -> int:
                 "chat_id": uid,
                 "text": f"✅ Отлично, {full_name}! Я запомнил тебя как владельца Сириуса.",
             })
-            # Подтверждаем offset
             _tg_call(cfg.tg_bot_token, "getUpdates", {"offset": offset, "timeout": 0})
             print(json.dumps({
                 "ok": True,
@@ -110,19 +118,33 @@ def wait_owner(cfg: config.Config, pin: str | None, timeout_sec: int) -> int:
             }, ensure_ascii=False, indent=2))
             return 0
 
-    print(json.dumps({"ok": False, "error": "Время ожидания сообщения в личке истекло"}, ensure_ascii=False))
+    print(json.dumps({"ok": False, "error": "Пока не увидел нажатия Start в личке бота"}, ensure_ascii=False))
     return 1
+
+
+def prepare_team(cfg: config.Config) -> int:
+    offset = _snapshot_offset(cfg.tg_bot_token)
+    st = store_mod.Store(cfg.db_path)
+    st.kv_set("pair:team_offset", str(offset))
+    st.close()
+    print(json.dumps({"ok": True, "team_offset": offset}, ensure_ascii=False))
+    return 0
 
 
 def wait_team(cfg: config.Config, timeout_sec: int) -> int:
     me = _tg_call(cfg.tg_bot_token, "getMe")
-    updates = _tg_call(cfg.tg_bot_token, "getUpdates", {"timeout": 1})
-    offset = (updates[-1]["update_id"] + 1) if updates else 0
+    assert isinstance(me, dict)
+    st = store_mod.Store(cfg.db_path)
+    saved_offset = st.kv_get("pair:team_offset")
+    st.close()
 
-    deadline = time.monotonic() + timeout_sec
+    offset = int(saved_offset) if (saved_offset and saved_offset.isdigit()) else 0
+    deadline = time.monotonic() + max(2, timeout_sec)
+
     while time.monotonic() < deadline:
-        wait = min(20, max(1, int(deadline - time.monotonic())))
+        wait = 1 if (deadline - time.monotonic() > timeout_sec - 1.5) else min(15, max(1, int(deadline - time.monotonic())))
         batch = _tg_call(cfg.tg_bot_token, "getUpdates", {"offset": offset, "timeout": wait})
+        assert isinstance(batch, list)
         for upd in batch:
             offset = upd["update_id"] + 1
             chat = None
@@ -154,7 +176,7 @@ def wait_team(cfg: config.Config, timeout_sec: int) -> int:
             }, ensure_ascii=False, indent=2))
             return 0
 
-    print(json.dumps({"ok": False, "error": "Не увидел добавления в группу за отведённое время"}, ensure_ascii=False))
+    print(json.dumps({"ok": False, "error": "Пока не увидел добавления бота или сообщения в группе"}, ensure_ascii=False))
     return 1
 
 
@@ -162,9 +184,10 @@ def main() -> int:
     p = argparse.ArgumentParser(description="Привязка Telegram без ручного поиска ID")
     p.add_argument("--prepare-owner", action="store_true")
     p.add_argument("--wait-owner", action="store_true")
+    p.add_argument("--prepare-team", action="store_true")
     p.add_argument("--wait-team", action="store_true")
     p.add_argument("--pin", default=None)
-    p.add_argument("--timeout", type=int, default=90)
+    p.add_argument("--timeout", type=int, default=30)
     args = p.parse_args()
 
     cfg = config.load(PROJECT_DIR, require_token=True)
@@ -172,9 +195,11 @@ def main() -> int:
         return prepare_owner(cfg)
     if args.wait_owner:
         return wait_owner(cfg, args.pin, args.timeout)
+    if args.prepare_team:
+        return prepare_team(cfg)
     if args.wait_team:
         return wait_team(cfg, args.timeout)
-    p.error("Укажи --prepare-owner, --wait-owner или --wait-team")
+    p.error("Укажи --prepare-owner, --wait-owner, --prepare-team или --wait-team")
     return 2
 
 
