@@ -923,6 +923,10 @@ async def on_text_message(message: Message):
             if ops:
                 await offer_board_actions(message, ops)
                 return
+            # Если человек просто отчитался под утренним постом для команды (с попутным вопросом
+            # коллегам и без прямого обращения к боту), не перехватываем разговор справочником.
+            if not called and re.search(r"\b(?:коллеги|ребят\w*|нам\s+|привет|отправил\w*|прислал\w*)\b", cleaned, re.I):
+                return
 
     if called or is_reply_to_bot:
         await process_team_turn(message, cleaned, author)

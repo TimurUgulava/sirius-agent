@@ -132,6 +132,13 @@ def run_tests() -> int:
         wm.write_closed_note("peregovory-nda", "Переговоры NDA", "Условие выкупа доли 20 процентов")
         check(len(st.search_memory("выкупа доли", sees_closed=False)) == 0, "закрытая папка вики скрыта от команды")
         check(len(st.search_memory("выкупа доли", sees_closed=True)) == 1, "закрытая папка вики видна владельцу")
+
+        # Привязка user_id к персональному допуску при первом сообщении и защита от перехвата логина
+        st.add_grant("@contractor_alex", granted_by="Алексей")
+        check(st.has_grant(None, "contractor_alex"), "допуск по логину до первого сообщения")
+        st.touch_person(501, "Contractor_Alex", "Саша")
+        check(st.has_grant(501, "new_username") and not st.has_grant(999, "contractor_alex"),
+              "после первого сообщения допуск жёстко привязан к user_id")
         st.close()
 
         # 5. Универсальный слой доски задач и нумерованные правки
@@ -155,7 +162,10 @@ def run_tests() -> int:
         bn = analyze_snapshot(snap, today)
         check(len(bn.due_today) == 1 and len(bn.overdue) == 1 and bn.overdue[0][1] == 5 and len(bn.untidy) == 1, "анализ узких мест на произвольных колонках")
         post_md, numbered = render_morning_post(snap, today)
-        check(len(numbered) == 3 and "PRJ-4" not in post_md, "бэклог не шумит в утреннем фокусе")
+        check(len(numbered) == 3 and "PRJ-4" not in post_md
+              and "__👤 Иван__" in post_md and "__👤 Мария__" in post_md
+              and post_md.count("Написать документацию") == 1,
+              "утренний фокус сгруппирован по людям без дублей карточек и без бэклога")
         ops = parse_numbered_reply("закрой 1; 2 — 15.12; 3 — Мария", numbered, today)
         check(len(ops) == 3 and ops[0]["op"] == "complete" and ops[1]["op"] == "set_deadline" and ops[2]["op"] == "assign", "разбор ответа по номерам утреннего поста")
 

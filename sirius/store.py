@@ -330,6 +330,7 @@ class Store:
                      *, private_ok: bool | None = None) -> None:
         if self.readonly or not user_id:
             return
+        uname_clean = (username or "").strip().lstrip("@")
         with self._lock:
             cur = self.db.execute("SELECT private_ok FROM people WHERE user_id = ?", (user_id,)).fetchone()
             pok = int(private_ok) if private_ok is not None else (cur["private_ok"] if cur else 0)
@@ -341,8 +342,14 @@ class Store:
                    name=excluded.name,
                    private_ok=MAX(people.private_ok, excluded.private_ok),
                    updated_ts=excluded.updated_ts""",
-                (user_id, (username or "").lstrip("@") or None, name, pok, _utc_now()),
+                (user_id, uname_clean or None, name, pok, _utc_now()),
             )
+            if uname_clean:
+                self.db.execute(
+                    "UPDATE grants SET user_id = ?, name = COALESCE(grants.name, ?) "
+                    "WHERE username = ? AND user_id IS NULL",
+                    (user_id, name, uname_clean.lower()),
+                )
             self.db.commit()
 
     def list_people(self) -> list[dict]:
@@ -388,12 +395,16 @@ class Store:
     def has_grant(self, user_id: int | None, username: str | None) -> bool:
         uname = (username or "").strip().lstrip("@").lower()
         with self._lock:
-            if uname:
-                row = self.db.execute("SELECT 1 FROM grants WHERE username = ?", (uname,)).fetchone()
-                if row:
-                    return True
             if user_id:
                 row = self.db.execute("SELECT 1 FROM grants WHERE user_id = ?", (user_id,)).fetchone()
+                if row:
+                    return True
+            if uname:
+                # До первого сообщения человека сверяем по логину; после привязки user_id
+                # чужой аккаунт с тем же логином допуск не наследует.
+                row = self.db.execute(
+                    "SELECT 1 FROM grants WHERE username = ? AND user_id IS NULL", (uname,)
+                ).fetchone()
                 if row:
                     return True
         return False

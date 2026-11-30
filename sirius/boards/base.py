@@ -109,32 +109,47 @@ def analyze_snapshot(snap: BoardSnapshot, today: date) -> Bottlenecks:
 
 
 def render_morning_post(snap: BoardSnapshot, today: date, greeting: str | None = None) -> tuple[str, list[dict]]:
-    """Формирует утренний фокус-пост и возвращает (markdown_text, нумерованные_строки)."""
+    """Формирует утренний фокус-пост по людям и возвращает (markdown_text, нумерованные_строки)."""
     b = analyze_snapshot(snap, today)
     head = greeting.strip() if greeting else persona.opener(today)
     lines = [f"**☀️ Фокус дня — {today.strftime('%d.%m.%Y')} ({snap.board_title})**", "", head]
     numbered: list[dict] = []
 
-    def add_item(task: TaskItem, suffix: str = "") -> str:
+    seen: set[str] = set()
+    by_person: dict[str, list[tuple[TaskItem, str]]] = {}
+    unassigned: list[tuple[TaskItem, str]] = []
+
+    def collect(task: TaskItem, note: str) -> None:
+        if task.id in seen:
+            return
+        seen.add(task.id)
+        if task.assignees:
+            owner = ", ".join(task.assignees)
+            by_person.setdefault(owner, []).append((task, note))
+        else:
+            unassigned.append((task, note))
+
+    for t, days in b.overdue[:15]:
+        collect(t, f"==просрочено на {days} дн.== (было {t.deadline})")
+    for t in b.due_today:
+        collect(t, "==сегодня срок==")
+    for t, why in b.untidy[:12]:
+        collect(t, why)
+
+    def render_row(task: TaskItem, suffix: str) -> str:
         numbered.append({"n": len(numbered) + 1, "id": task.id, "short_id": task.short_id, "title": task.title})
-        who = ", ".join(f"**{a}**" for a in task.assignees) if task.assignees else "_без ответственного_"
-        extra = f" · {suffix}" if suffix else ""
-        return f"{len(numbered)}. {who} — {task.title}{extra}"
+        extra = f" — {suffix}" if suffix else ""
+        return f"{len(numbered)}. **{task.title}**{extra}"
 
-    if b.due_today:
-        lines += ["", "**🎯 Срок сегодня**"]
-        for t in b.due_today:
-            lines.append(add_item(t))
+    for owner, items in by_person.items():
+        lines += ["", f"__👤 {owner}__"]
+        for task, note in items:
+            lines.append(render_row(task, note))
 
-    if b.overdue:
-        lines += ["", "**🔥 Просрочено (нужно решение: закрыть, перенести или снять срок)**"]
-        for t, days in b.overdue[:15]:
-            lines.append(add_item(t, f"просрочено на **{days} дн.** (было {t.deadline})"))
-
-    if b.untidy:
-        lines += ["", "**🧹 Причесать на доске**"]
-        for t, why in b.untidy[:12]:
-            lines.append(add_item(t, why))
+    if unassigned:
+        lines += ["", "__🧹 Без ответственного__"]
+        for task, note in unassigned:
+            lines.append(render_row(task, note))
 
     if not numbered:
         lines += ["", "На сегодня срочных хвостов и просрочки нет — все рабочие карточки в порядке."]
