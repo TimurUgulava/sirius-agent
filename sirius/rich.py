@@ -28,6 +28,7 @@ except ImportError:
 
 LIMIT = 30000
 MAX_BLOCKS = 200
+SPACER = "⠀"  # пустой абзац: соседние блоки Telegram Rich ставит вплотную
 
 _INLINE = re.compile(
     r"\*\*(.+?)\*\*|(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)|`([^`\n]+)`"
@@ -81,60 +82,96 @@ def inline(text: str):
 
 
 def build_parts(text: str) -> list:
-    """Строит список `InputRichMessage` или пустой список, если Rich недоступен."""
+    """Строит список `InputRichMessage` с компактными заголовками и воздухом между пунктами."""
     if not AVAILABLE or not (text or "").strip():
         return []
     blocks: list = []
+    para: list[str] = []
     lines = (text or "").strip().splitlines()
     i = 0
     first_heading = True
+    need_spacer = False
+
+    def emit_spacer() -> None:
+        nonlocal need_spacer
+        if need_spacer:
+            need_spacer = False
+            if blocks and not isinstance(blocks[-1], (InputRichBlockSectionHeading, InputRichBlockDivider)):
+                blocks.append(InputRichBlockParagraph(text=SPACER))
+
+    def flush_para() -> None:
+        if para:
+            emit_spacer()
+            blocks.append(InputRichBlockParagraph(text=inline("\n".join(para))))
+            para.clear()
+
     while i < len(lines):
-        ln = lines[i]
+        ln = lines[i].rstrip()
         s = ln.strip()
         if not s:
+            flush_para()
+            if blocks:
+                need_spacer = True
             i += 1
             continue
         if _DIVIDER.match(s):
+            flush_para()
+            need_spacer = False
             blocks.append(InputRichBlockDivider())
             i += 1
             continue
         hm = _HEADING.match(s)
         if hm:
+            flush_para()
+            emit_spacer()
             title = (hm.group("lead") + hm.group("t")).strip()
-            blocks.append(InputRichBlockSectionHeading(text=title, level=1 if first_heading else 2))
+            blocks.append(InputRichBlockSectionHeading(
+                text=inline(title),
+                size=4 if first_heading else 5,
+            ))
             first_heading = False
             i += 1
             continue
+        first_heading = False
         bm = _BULLET.match(ln)
         if bm:
-            items = []
-            while i < len(lines):
-                m = _BULLET.match(lines[i])
-                if not m:
-                    break
-                items.append(InputRichBlockListItem(text=inline(m.group("t").strip())))
-                i += 1
-            blocks.append(InputRichBlockList(items=items, ordered=False))
+            nested = ln.lstrip().startswith("↳") or len(bm.group("indent")) >= 2
+            if not nested and para:
+                flush_para()
+                need_spacer = True
+            para.append(("   ↳ " if nested else "▪ ") + bm.group("t").strip())
+            i += 1
             continue
         nm = _NUMBERED.match(ln)
         if nm:
+            flush_para()
             items = []
             while i < len(lines):
                 m = _NUMBERED.match(lines[i])
                 if not m:
                     break
-                items.append(InputRichBlockListItem(text=inline(m.group("t").strip())))
+                items.append(InputRichBlockListItem(
+                    blocks=[InputRichBlockParagraph(text=inline(m.group("t").strip()))],
+                    value=int(m.group("n")),
+                    type="1",
+                ))
                 i += 1
-            blocks.append(InputRichBlockList(items=items, ordered=True))
+            emit_spacer()
+            blocks.append(InputRichBlockList(items=items))
             continue
         if s.startswith(">"):
+            flush_para()
             q_lines = []
             while i < len(lines) and lines[i].strip().startswith(">"):
                 q_lines.append(lines[i].strip().lstrip(">").strip())
                 i += 1
-            blocks.append(InputRichBlockBlockQuotation(text=inline("\n".join(q_lines))))
+            emit_spacer()
+            blocks.append(InputRichBlockBlockQuotation(
+                blocks=[InputRichBlockParagraph(text=inline("\n".join(q_lines)))]
+            ))
             continue
         if s.startswith("```"):
+            flush_para()
             lang = s[3:].strip()
             i += 1
             code_lines = []
@@ -143,14 +180,25 @@ def build_parts(text: str) -> list:
                 i += 1
             if i < len(lines):
                 i += 1
+            emit_spacer()
             blocks.append(InputRichBlockPreformatted(text="\n".join(code_lines), language=lang or None))
             continue
-        blocks.append(InputRichBlockParagraph(text=inline(s)))
+        if para and para[0].lstrip().startswith(("▪ ", "↳ ")):
+            flush_para()
+            need_spacer = True
+        para.append(s)
         i += 1
 
+    flush_para()
     if not blocks:
         return []
     messages = []
     for start in range(0, len(blocks), MAX_BLOCKS):
-        messages.append(InputRichMessage(blocks=blocks[start:start + MAX_BLOCKS]))
+        chunk = list(blocks[start:start + MAX_BLOCKS])
+        while chunk and isinstance(chunk[0], InputRichBlockParagraph) and getattr(chunk[0], "text", None) == SPACER:
+            chunk.pop(0)
+        while chunk and isinstance(chunk[-1], InputRichBlockParagraph) and getattr(chunk[-1], "text", None) == SPACER:
+            chunk.pop()
+        if chunk:
+            messages.append(InputRichMessage(blocks=chunk))
     return messages

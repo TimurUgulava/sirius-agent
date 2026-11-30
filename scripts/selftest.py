@@ -22,6 +22,7 @@ from sirius import (
     names,
     persona,
     prompts,
+    rich,
     store as store_mod,
     team_profile,
     wiki as wiki_mod,
@@ -182,6 +183,15 @@ def run_tests() -> int:
         ]
         cleaned_tr, spks = fireflies.format_sentences(sents)
         check("оклады" not in cleaned_tr and "задачи спринта" in cleaned_tr, "вырезка последних N минут из стенограммы созвона")
+
+        # 7. Rich Messages: компактный заголовок и пустые строки между пунктами
+        if rich.AVAILABLE:
+            rm_parts = rich.build_parts("**Короткий заголовок**\n\n▪ Первый пункт\n▪ Второй пункт\n\nИтоговый абзац.")
+            rm_blocks = rm_parts[0].blocks if rm_parts else []
+            rm_heads = [b for b in rm_blocks if getattr(b, "size", None) is not None]
+            rm_spacers = [b for b in rm_blocks if getattr(b, "text", None) == rich.SPACER]
+            check(len(rm_parts) == 1 and rm_heads and rm_heads[0].size == 4 and len(rm_spacers) == 2,
+                  "Rich-ответы: компактный заголовок 4-го уровня и пустые строки между пунктами")
 
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1

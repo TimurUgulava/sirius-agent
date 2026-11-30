@@ -135,14 +135,15 @@ class _ScopedOutbox:
             send_rich = getattr(self.p.bot, "send_rich_message", None)
             if callable(send_rich):
                 try:
+                    from aiogram.types import ReplyParameters
                     parts = rich.build_parts(md_text)
                     last = None
                     for part in parts:
-                        last = await send_rich(
-                            chat_id=chat_id,
-                            rich_message=part,
-                            reply_to_message_id=reply_to_message_id,
+                        rp = (
+                            ReplyParameters(message_id=reply_to_message_id, allow_sending_without_reply=True)
+                            if reply_to_message_id else None
                         )
+                        last = await send_rich(chat_id, part, reply_parameters=rp)
                         reply_to_message_id = None
                         self.p._record(self.feature, chat_id, "rich", len(md_text), True, getattr(last, "message_id", None))
                     if last is not None:
