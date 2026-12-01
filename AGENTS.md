@@ -13,7 +13,7 @@
 
 1. **Всегда общайся на русском языке** (если пользователь явно не попросил другой язык), дружелюбно, коротко и без перегруза терминами.
 2. **Иди по ОДНОМУ шагу за раз.** Никогда не вываливай пользователю анкету из 10 вопросов в одном сообщении. Задал один понятный вопрос → получил ответ → сам выполнил скрипт и проверил ключ → перешёл к следующему шагу.
-3. **Не проси человека редактировать `.env` или искать `CHAT_ID` руками.** Записывай ключи через `scripts/onboard_cli.py`, проверяй их на лету через `scripts/check_integrations.py`, а Telegram привязывай автоматически через `scripts/pair_telegram.py`.
+3. **Секретные ключи и токены — только через локальный `.env`, не в чат!** Никогда не проси пользователя отправлять токены и API-ключи прямо в переписку: вместо этого открой ему локальный файл командой `python3 scripts/onboard_cli.py open-env`, назови точную строку (например `TELEGRAM_BOT_TOKEN=`), попроси вставить ключ, сохранить файл и написать «готово». **Никогда не читай и не выводи содержимое `.env` в чат** — проверяй ключи на лету через `scripts/check_integrations.py`. Несекретные настройки (`config.env`, `team_profile.json`) заполняй сам через `scripts/onboard_cli.py`, а Telegram привязывай автоматически через `scripts/pair_telegram.py`.
 4. **Секреты береги:** никогда не коммить `.env`, `config.env`, `team_profile.json` и папку `var/` в Git.
 5. **Умей продолжать с любого места:** всегда начинай с проверки `python3 scripts/onboard_cli.py status`, чтобы видеть, что уже настроено, и не спрашивать повторно.
 
@@ -35,14 +35,17 @@
 
 ---
 
-### Шаг 1. Telegram-бот и автопривязка (без поиска ID)
-1. Спроси токен бота от `@BotFather` (если у пользователя ещё нет бота — подскажи в 2 строки: открыть `@BotFather` → `/newbot` → придумать имя и username на `...bot`, а заодно зайти в *Bot Settings → Group Privacy → Turn off*, чтобы бот видел переписку команды в чате).
-2. Получив токен, сохрани и проверь его:
+### Шаг 1. Telegram-бот и автопривязка (без поиска ID и без токена в чате)
+1. Подскажи пользователю в 2 строки, как получить токен в `@BotFather` (открыть `@BotFather` → `/newbot` → придумать имя и username на `...bot`, а заодно зайти в *Bot Settings → Group Privacy → Turn off*, чтобы бот видел переписку команды в чате), и **сразу открой локальный `.env`**:
    ```bash
-   .venv/bin/python scripts/onboard_cli.py set-key TELEGRAM_BOT_TOKEN "<токен>" --secret
+   python3 scripts/onboard_cli.py open-env
+   ```
+   Попроси пользователя вставить токен в строку `TELEGRAM_BOT_TOKEN=`, сохранить файл (`Cmd+S` / `Ctrl+S`) и написать в чат *«готово»* (**не вставляя сам токен в переписку**). Дождись ответа пользователя.
+2. Как только пользователь написал «готово», проверь токен (не читая и не печатая `.env`!):
+   ```bash
    .venv/bin/python scripts/check_integrations.py --telegram
    ```
-   *(Если в ответе `can_read_all_group_messages: false`, мягко напомни выключить Group Privacy в `@BotFather` или выдать боту права админа в группе.)*
+   *(Если пользователь всё же прислал токен прямо в чат — запиши его через `.venv/bin/python scripts/onboard_cli.py set-key TELEGRAM_BOT_TOKEN "<токен>" --secret` и проверь той же командой. Если в ответе `can_read_all_group_messages: false`, мягко напомни выключить Group Privacy в `@BotFather` или выдать боту права админа в группе.)*
 3. **Привязка владельца (пошагово, без блокировки чата!):**
    Сначала сгенерируй ссылку привязки и сохрани стартовый `offset`:
    ```bash
@@ -68,10 +71,9 @@
 ---
 
 ### Шаг 2. Языковая модель (DeepSeek API)
-1. Попроси API-ключ **DeepSeek** (подскажи прямую ссылку: `https://platform.deepseek.com/api_keys`).
-2. Сохрани и проверь живым запросом:
+1. Подскажи прямую ссылку для выпуска ключа **DeepSeek**: `https://platform.deepseek.com/api_keys`, открой локальный `.env` (`python3 scripts/onboard_cli.py open-env`) и попроси вставить ключ в строку `DEEPSEEK_API_KEY=`, сохранить файл и написать *«готово»* (не отправляя ключ в чат).
+2. После ответа проверь подключение живым запросом:
    ```bash
-   .venv/bin/python scripts/onboard_cli.py set-key DEEPSEEK_API_KEY "<ключ>" --secret
    .venv/bin/python scripts/check_integrations.py --deepseek
    ```
 
@@ -103,21 +105,21 @@
 
 - **Если выбрали работу без доски:** оставь `BOARD_PROVIDER=none` и иди к Шагу 5.
 - **Если выбрали YouGile:**
-  1. Подскажи, где взять API-ключ (в YouGile или через REST API — см. [`docs/ONBOARDING.md`](docs/ONBOARDING.md)).
-  2. Запиши `YOUGILE_API_KEY` и `BOARD_PROVIDER=yougile`, запусти `.venv/bin/python scripts/check_integrations.py --yougile` — покажи пользователю найденные проекты и доски, запиши выбранный `YOUGILE_BOARD_ID` (или `YOUGILE_PROJECT_ID` и режим `YOUGILE_BOARD_MODE=single|monthly`) и проверь снимок через `.venv/bin/python scripts/check_board.py`.
+  1. Подскажи, где взять API-ключ (см. [`docs/ONBOARDING.md`](docs/ONBOARDING.md)), открой `.env` (`python3 scripts/onboard_cli.py open-env`) и попроси вставить ключ в `YOUGILE_API_KEY=`, сохранить и написать «готово».
+  2. Выстави `.venv/bin/python scripts/onboard_cli.py set-key BOARD_PROVIDER yougile`, запусти `.venv/bin/python scripts/check_integrations.py --yougile` — покажи пользователю найденные проекты и доски, запиши выбранный `YOUGILE_BOARD_ID` (или `YOUGILE_PROJECT_ID` и режим `YOUGILE_BOARD_MODE=single|monthly`) и проверь снимок через `.venv/bin/python scripts/check_board.py`.
 - **Если выбрали другую систему:**
   1. Прочитай контракт [`sirius/boards/ADAPTER_SPEC.md`](sirius/boards/ADAPTER_SPEC.md).
-  2. Найди официальную документацию API названной системы (или изучи ссылку пользователя) и коротко объясни, как получить API-токен.
-  3. Запиши токен в `.env`, поставь `BOARD_PROVIDER=custom`, напиши адаптер в `sirius/boards/custom.py` и убедись, что `.venv/bin/python scripts/check_board.py` успешно читает колонки и задачи!
+  2. Найди официальную документацию API названной системы (или изучи ссылку пользователя), коротко объясни, как получить API-токен, и попроси вставить его в локальный `.env` (через `open-env`).
+  3. Поставь `BOARD_PROVIDER=custom`, напиши адаптер в `sirius/boards/custom.py` и убедись, что `.venv/bin/python scripts/check_board.py` успешно читает колонки и задачи!
 
 ---
 
 ### Шаг 5. Голос и созвоны: Deepgram, Fireflies и Zoom
-Предложи подключить мультимедийные и созвонные возможности (каждую можно подключить сейчас или пропустить и включить позже одной фразой):
+Предложи подключить мультимедийные и созвонные возможности (каждую можно подключить сейчас через локальный `.env` командой `open-env` или пропустить и включить позже одной фразой):
 1. **Deepgram** (`DEEPGRAM_API_KEY`) — чтобы Сириус расшифровывал голосовые сообщения и видеокружки в чатах и понимал голосовые поручения (даёт стартовый бонус на `console.deepgram.com`). Проверка: `.venv/bin/python scripts/check_integrations.py --deepgram`.
 2. **Fireflies** (`FIREFLIES_API_KEY`) — чтобы Сириус ходил нотетейкером на созвоны, собирал протоколы с защитой приватности (*«это не для протокола»*) и складывал их в вики. Проверка: `.venv/bin/python scripts/check_integrations.py --fireflies`.
 3. **Zoom** (`ZOOM_ACCOUNT_ID`, `ZOOM_CLIENT_ID`, `ZOOM_CLIENT_SECRET`) — чтобы прямо в чате или личке писать *«Сириус, создай зум сейчас»* и мгновенно получать готовую ссылку на встречу.
-   - Если пользователь хочет подключить Zoom — дай ему чёткую инструкцию на 5 шагов из [`docs/ONBOARDING.md`](docs/ONBOARDING.md) (раздел Zoom Server-to-Server OAuth с точным списком 3 прав `meeting:...`), запиши три ключа и проверь через `.venv/bin/python scripts/check_integrations.py --zoom`.
+   - Если пользователь хочет подключить Zoom — дай ему чёткую инструкцию на 5 шагов из [`docs/ONBOARDING.md`](docs/ONBOARDING.md) (раздел Zoom Server-to-Server OAuth с точным списком 3 прав `meeting:...`), открой `.env` через `open-env`, чтобы пользователь вставил три значения локально, и проверь через `.venv/bin/python scripts/check_integrations.py --zoom`.
 
 ---
 

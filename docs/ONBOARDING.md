@@ -8,7 +8,7 @@
 
 1. Откройте в Telegram официального бота [@BotFather](https://t.me/BotFather) и отправьте команду `/newbot`.
 2. Укажите отображаемое имя (например, `Сириус`) и уникальный username, оканчивающийся на `bot`.
-3. Скопируйте выданный **HTTP API Token**.
+3. Скопируйте выданный **HTTP API Token** и вставьте его в строку `TELEGRAM_BOT_TOKEN=` в локальном файле `.env` (агент откроет его сам — отправлять токен в чат не нужно).
 4. **Важно для работы в групповом чате команды:** чтобы Сириус видел рабочую переписку и мог собирать вечерние итоги и вики:
    - либо в `@BotFather` отправьте `/mybots` → выберите бота → **Bot Settings** → **Group Privacy** → нажмите **Turn off**;
    - либо сделайте бота администратором в групповом чате команды.
@@ -21,7 +21,7 @@
 
 1. Перейдите на [platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys).
 2. Пополните баланс на минимальную сумму (\$2–\$5 хватает команде на недели активной работы за счёт кэширования контекста) и нажмите **Create new API key**.
-3. Передайте ключ `sk-...` агенту — он запишет `DEEPSEEK_API_KEY` в `.env` и проверит ответ модели.
+3. Вставьте ключ `sk-...` в строку `DEEPSEEK_API_KEY=` в локальном `.env` (агент откроет файл сам, без отправки ключа в чат), сохраните и напишите «готово» — агент проверит ответ модели.
 
 *(Продвинутая опция: в `config.env` можно указать любой OpenAI-совместимый `LLM_BASE_URL`, `LLM_FAST_MODEL` и `LLM_DEEP_MODEL`.)*
 
@@ -55,7 +55,7 @@
 
 1. Зарегистрируйтесь на [console.deepgram.com](https://console.deepgram.com/) (новым аккаунтам начисляется стартовый кредит, которого хватает на тысячи голосовых).
 2. Нажмите **Create a New API Key** и скопируйте ключ.
-3. Передайте ключ агенту (`DEEPGRAM_API_KEY`). Проверка:
+3. Вставьте ключ в строку `DEEPGRAM_API_KEY=` в локальном `.env` и сохраните. Проверка:
    ```bash
    .venv/bin/python scripts/check_integrations.py --deepgram
    ```
@@ -65,7 +65,7 @@
 ## 5. Fireflies.ai (запись созвонов и умные протоколы)
 
 1. Откройте [app.fireflies.ai/integrations/custom/fireflies](https://app.fireflies.ai/integrations/custom/fireflies) (или *Integrations → Fireflies API*).
-2. Скопируйте ваш **API Key** и передайте агенту (`FIREFLIES_API_KEY`).
+2. Скопируйте ваш **API Key** и вставьте его в строку `FIREFLIES_API_KEY=` в локальном `.env`.
 3. Проверка:
    ```bash
    .venv/bin/python scripts/check_integrations.py --fireflies
@@ -89,7 +89,7 @@
    - `meeting:read:meeting:admin` (*View a meeting*)
    - `meeting:read:list_meetings:admin` (*View a user's meetings* — нужно, чтобы Сириус проверял, не занят ли слот другой встречей)
 6. Перейдите на вкладку **Activation** и нажмите **Activate your app**.
-7. Передайте три ключа агенту и проверьте подключение:
+7. Вставьте три значения в локальный `.env`, сохраните файл и проверьте подключение:
    ```bash
    .venv/bin/python scripts/check_integrations.py --zoom
    ```

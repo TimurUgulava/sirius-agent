@@ -38,6 +38,41 @@ def _find_python() -> str:
     return sys.executable
 
 
+def _install_deps(venv_py: Path) -> None:
+    """Установить зависимости из requirements.txt (с поддержкой локального PIP_FIND_LINKS)."""
+    req_file = PROJECT_DIR / "requirements.txt"
+    find_links = os.environ.get("PIP_FIND_LINKS", "").strip()
+    if not find_links:
+        local_wh = PROJECT_DIR.parent / ".wheelhouse"
+        if local_wh.is_dir():
+            find_links = str(local_wh.resolve())
+    no_index = os.environ.get("PIP_NO_INDEX", "").strip().lower() in ("1", "true", "yes")
+
+    if not find_links and not no_index:
+        print("Устанавливаю зависимости (aiogram, APScheduler)...")
+        subprocess.check_call([str(venv_py), "-m", "pip", "install", "-q", "--upgrade", "pip"])
+        subprocess.check_call([str(venv_py), "-m", "pip", "install", "-q", "-r", str(req_file)])
+        return
+
+    print("Устанавливаю зависимости из локального кэша (aiogram, APScheduler)...")
+    env = os.environ.copy()
+    base_cmd = [str(venv_py), "-m", "pip", "install", "-q", "--disable-pip-version-check"]
+    if find_links:
+        fl_path = Path(find_links).expanduser()
+        if fl_path.is_dir():
+            base_cmd += ["--find-links", str(fl_path.resolve())]
+            env.pop("PIP_FIND_LINKS", None)
+
+    if no_index:
+        subprocess.check_call([*base_cmd, "--no-index", "-r", str(req_file)], env=env)
+        return
+
+    try:
+        subprocess.check_call([*base_cmd, "--no-index", "-r", str(req_file)], env=env)
+    except subprocess.CalledProcessError:
+        subprocess.check_call([*base_cmd, "-r", str(req_file)], env=env)
+
+
 def cmd_init(args) -> int:
     venv_dir = PROJECT_DIR / ".venv"
     venv_py = venv_dir / "bin" / "python"
@@ -47,9 +82,7 @@ def cmd_init(args) -> int:
         subprocess.check_call([base_py, "-m", "venv", str(venv_dir)])
 
     if not args.skip_pip:
-        print("Устанавливаю зависимости (aiogram, APScheduler)...")
-        subprocess.check_call([str(venv_py), "-m", "pip", "install", "-q", "--upgrade", "pip"])
-        subprocess.check_call([str(venv_py), "-m", "pip", "install", "-q", "-r", str(PROJECT_DIR / "requirements.txt")])
+        _install_deps(venv_py)
 
     env_path = PROJECT_DIR / ".env"
     if not env_path.exists():
@@ -122,6 +155,44 @@ def cmd_status(_args) -> int:
     return 0
 
 
+def cmd_open_env(_args) -> int:
+    env_path = PROJECT_DIR / ".env"
+    if not env_path.exists():
+        example = PROJECT_DIR / ".env.example"
+        if example.exists():
+            shutil.copyfile(example, env_path)
+        else:
+            env_path.write_text("", encoding="utf-8")
+        os.chmod(env_path, 0o600)
+
+    opened = False
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(
+                ["open", "-t", str(env_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            opened = True
+        elif sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            opener = shutil.which("xdg-open")
+            if opener:
+                subprocess.Popen(
+                    [opener, str(env_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                opened = True
+        elif sys.platform == "win32":
+            os.startfile(str(env_path))  # type: ignore[attr-defined]
+            opened = True
+    except Exception:
+        opened = False
+
+    print(json.dumps({"ok": True, "opened": opened, "env_file": str(env_path)}, ensure_ascii=False))
+    return 0
+
+
 def cmd_set_key(args) -> int:
     from sirius import config
     secret_keys = {
@@ -181,6 +252,9 @@ def main() -> int:
 
     p_st = sub.add_parser("status", help="Показать статус шагов онбординга в JSON")
     p_st.set_defaults(func=cmd_status)
+
+    p_open = sub.add_parser("open-env", help="Открыть локальный .env в текстовом редакторе для безопасного ввода ключей")
+    p_open.set_defaults(func=cmd_open_env)
 
     p_key = sub.add_parser("set-key", help="Записать ключ в .env или config.env")
     p_key.add_argument("key")
