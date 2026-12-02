@@ -104,10 +104,15 @@ def cmd_init(args) -> int:
     wm = wiki.WikiManager(cfg.wiki_dir)
     wm.ensure_initialized(prof.team_name)
 
+    opened = False
+    if not getattr(args, "no_open", False):
+        opened = _open_env_file(env_path)
+
     print(json.dumps({
         "ok": True,
         "venv_python": str(venv_py),
         "env_file": str(env_path),
+        "env_opened": opened,
         "config_file": str(cfg_path),
         "wiki_dir": str(cfg.wiki_dir),
     }, ensure_ascii=False, indent=2))
@@ -155,6 +160,40 @@ def cmd_status(_args) -> int:
     return 0
 
 
+def _open_env_file(env_path: Path) -> bool:
+    """Открывает локальный .env в текстовом редакторе поверх окон."""
+    try:
+        if sys.platform == "darwin":
+            res = subprocess.run(
+                ["open", "-a", "TextEdit", str(env_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            if res.returncode != 0:
+                subprocess.Popen(
+                    ["open", "-t", str(env_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            return True
+        if sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            opener = shutil.which("xdg-open")
+            if opener:
+                subprocess.Popen(
+                    [opener, str(env_path)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+        if sys.platform == "win32":
+            os.startfile(str(env_path))  # type: ignore[attr-defined]
+            return True
+    except Exception:
+        return False
+    return False
+
+
 def cmd_open_env(_args) -> int:
     env_path = PROJECT_DIR / ".env"
     if not env_path.exists():
@@ -165,30 +204,7 @@ def cmd_open_env(_args) -> int:
             env_path.write_text("", encoding="utf-8")
         os.chmod(env_path, 0o600)
 
-    opened = False
-    try:
-        if sys.platform == "darwin":
-            subprocess.Popen(
-                ["open", "-t", str(env_path)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            opened = True
-        elif sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            opener = shutil.which("xdg-open")
-            if opener:
-                subprocess.Popen(
-                    [opener, str(env_path)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                opened = True
-        elif sys.platform == "win32":
-            os.startfile(str(env_path))  # type: ignore[attr-defined]
-            opened = True
-    except Exception:
-        opened = False
-
+    opened = _open_env_file(env_path)
     print(json.dumps({"ok": True, "opened": opened, "env_file": str(env_path)}, ensure_ascii=False))
     return 0
 

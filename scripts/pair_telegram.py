@@ -107,7 +107,12 @@ def wait_owner(cfg: config.Config, pin: str | None, timeout_sec: int) -> int:
 
             _tg_call(cfg.tg_bot_token, "sendMessage", {
                 "chat_id": uid,
-                "text": f"✅ Отлично, {full_name}! Я запомнил тебя как владельца Сириуса.",
+                "text": (
+                    f"👋 Привет, {full_name}! Я Сириус — твой нейро-тимлид.\n\n"
+                    "Я запомнил тебя как владельца и уже связан с твоим компьютером. "
+                    "Сейчас донастроим нейросеть и запустимся — как только я выйду на связь, "
+                    "пришлю сюда короткий план, куда меня добавить и что я там буду делать."
+                ),
             })
             _tg_call(cfg.tg_bot_token, "getUpdates", {"offset": offset, "timeout": 0})
             print(json.dumps({

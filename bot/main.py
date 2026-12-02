@@ -331,6 +331,11 @@ async def on_mode_button(cb: CallbackQuery):
     action = parts[1] if len(parts) > 1 else "home"
     toast_msg = None
 
+    if action == "open_home":
+        text, kb = render_signals_home()
+        await rt.out.to("signals").say(cb.message, text, parse_mode="HTML", reply_markup=kb)
+        await rt.out.toast(cb)
+        return
     if action == "home":
         text, kb = render_signals_home()
     elif action == "grp" and len(parts) >= 3:
@@ -1248,6 +1253,55 @@ def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     return sched
 
 
+async def _send_first_launch_welcome(runtime: Runtime, bot_username: str) -> None:
+    """Один раз при первом запуске шлёт владельцу в личку понятный онбординг-план."""
+    cfg = runtime.cfg
+    if not cfg.owner_chat_id:
+        return
+    if runtime.store.kv_get("onboard:welcome_sent"):
+        return
+
+    modules = ["Telegram", "Мозг (DeepSeek)", "База знаний (Obsidian)"]
+    if cfg.voice_ready:
+        modules.append("Голос (Deepgram — расшифровка войсов)")
+    if cfg.board_ready:
+        modules.append(f"Трекер задач ({cfg.board_provider})")
+    if cfg.fireflies_ready:
+        modules.append("Протоколы созвонов (Fireflies)")
+    if cfg.zoom_ready:
+        modules.append("Создание встреч (Zoom)")
+
+    owner = html.escape(cfg.profile.owner_name or "друг")
+    bname = html.escape(cfg.profile.bot_name or "Сириус")
+    team = html.escape(cfg.profile.team_name or "команды")
+    mods_html = "\n".join(f"• {html.escape(m)}" for m in modules)
+
+    text = (
+        f"🚀 <b>{bname} запущен и на связи!</b>\n\n"
+        f"Привет, {owner}! Я готов работать нейро-тимлидом для «{team}».\n\n"
+        f"<blockquote><b>Что уже подключено сейчас:</b>\n{mods_html}</blockquote>\n\n"
+        "<b>С чего начать (3 простых шага):</b>\n\n"
+        "1. <b>Добавь меня в рабочий чат команды</b> — я сам пришлю тебе сюда кнопку "
+        "«Сделать главным чатом команды». В чате я начну читать переписку, расшифровывать голосовые "
+        "и фиксировать договорённости в базу знаний.\n\n"
+        "2. <b>Открой пульт /signals</b> — я не вываливаю всё на команду сразу: каждый отчёт "
+        "(утренний фокус, вечерние итоги, напоминания) сначала можно включить в режиме «Только мне», "
+        "а потом открыть всей команде.\n\n"
+        "3. <b>Проверь меня прямо здесь</b> — задай любой вопрос текстом или голосом, я уже отвечаю."
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🎛 Открыть пульт /signals", callback_data="mode:open_home"),
+    ]])
+    try:
+        await runtime.bot.send_message(
+            cfg.owner_chat_id, text, parse_mode="HTML", reply_markup=kb
+        )
+        runtime.store.kv_set("onboard:welcome_sent", "1")
+        log.info("Отправлено приветственное онбординг-сообщение владельцу @%s", bot_username)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Не удалось отправить приветствие владельцу: %s", e)
+
+
 async def main() -> None:
     global rt
     cfg = config_mod.load(PROJECT_DIR)
@@ -1260,6 +1314,7 @@ async def main() -> None:
     sched = setup_scheduler(rt)
     sched.start()
     log.info("Запущен @%s (v%s) · команда=%s · доска=%s", me.username, __version__, cfg.profile.team_name, cfg.board_provider)
+    await _send_first_launch_welcome(rt, me.username or "")
     try:
         await dp.start_polling(rt.bot, allowed_updates=dp.resolve_used_update_types())
     finally:
