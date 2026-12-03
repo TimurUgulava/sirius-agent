@@ -44,9 +44,41 @@ def _snapshot_offset(token: str) -> int:
     return (updates[-1]["update_id"] + 1) if updates else 0
 
 
+def _set_bot_avatar(token: str) -> bool:
+    """Ставит боту аватарку Сириуса через Bot API setMyProfilePhoto (если файл на месте)."""
+    avatar = PROJECT_DIR / "assets" / "sirius-avatar.jpg"
+    if not avatar.exists():
+        return False
+    boundary = f"----SiriusAvatar{secrets.token_hex(8)}"
+    photo_meta = json.dumps({"type": "static", "photo": "attach://avatar"})
+    body = b"".join([
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="photo"\r\n\r\n'
+        f"{photo_meta}\r\n"
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="avatar"; filename="sirius-avatar.jpg"\r\n'
+        f"Content-Type: image/jpeg\r\n\r\n".encode("utf-8"),
+        avatar.read_bytes(),
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ])
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/setMyProfilePhoto",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            resp = json.load(r)
+        return bool(resp.get("ok"))
+    except Exception:
+        return False
+
+
 def prepare_owner(cfg: config.Config) -> int:
     me = _tg_call(cfg.tg_bot_token, "getMe")
     assert isinstance(me, dict)
+    avatar_set = _set_bot_avatar(cfg.tg_bot_token)
     offset = _snapshot_offset(cfg.tg_bot_token)
     pin = f"SIRIUS-{secrets.randbelow(9000) + 1000}"
     st = store_mod.Store(cfg.db_path)
@@ -60,6 +92,7 @@ def prepare_owner(cfg: config.Config) -> int:
         "pin": pin,
         "deep_link": f"https://t.me/{username}?start={pin}" if username else "",
         "can_read_all_group_messages": bool(me.get("can_read_all_group_messages")),
+        "avatar_set": avatar_set,
     }, ensure_ascii=False, indent=2))
     return 0
 

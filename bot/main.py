@@ -336,6 +336,15 @@ async def on_mode_button(cb: CallbackQuery):
         await rt.out.to("signals").say(cb.message, text, parse_mode="HTML", reply_markup=kb)
         await rt.out.toast(cb)
         return
+    if action == "caps":
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🎛 Открыть пульт /signals", callback_data="mode:open_home"),
+        ]])
+        await rt.out.to("help").say(
+            cb.message, help_card.capabilities_html(rt.cfg), parse_mode="HTML", reply_markup=kb
+        )
+        await rt.out.toast(cb)
+        return
     if action == "home":
         text, kb = render_signals_home()
     elif action == "grp" and len(parts) >= 3:
@@ -937,9 +946,26 @@ async def on_text_message(message: Message):
         await process_team_turn(message, cleaned, author)
 
 
+_CAPABILITIES_RE = re.compile(
+    r"(что\s+ты\s+умеешь|какие\s+(у\s+тебя\s+)?(есть\s+)?возможност|что\s+(ты\s+)?можешь(\s+сделать)?|"
+    r"чем\s+(ты\s+)?можешь\s+помочь|расскажи\s+(про|о)\s+себе|твои\s+функци)",
+    re.I,
+)
+
+
 async def process_private_turn(message: Message, text: str, author: str) -> None:
     assert rt is not None
     is_owner = rt.access.is_owner(message.from_user)
+
+    # Развёрнутая карточка возможностей на живой вопрос «что ты умеешь?»
+    if _CAPABILITIES_RE.search(text) and len(text) < 160:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🎛 Открыть пульт /signals", callback_data="mode:open_home"),
+        ]]) if is_owner else None
+        await rt.out.to("help").say(
+            message, help_card.capabilities_html(rt.cfg), parse_mode="HTML", reply_markup=kb
+        )
+        return
 
     # «Откуда ты это взял?» репликой в личке
     if message.reply_to_message and answer_mod.wants_sources(text):
@@ -1290,7 +1316,8 @@ async def _send_first_launch_welcome(runtime: Runtime, bot_username: str) -> Non
         "3. <b>Проверь меня прямо здесь</b> — задай любой вопрос текстом или голосом, я уже отвечаю."
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🎛 Открыть пульт /signals", callback_data="mode:open_home"),
+        InlineKeyboardButton(text="✨ Что я умею", callback_data="mode:caps"),
+        InlineKeyboardButton(text="🎛 Пульт /signals", callback_data="mode:open_home"),
     ]])
     try:
         await runtime.bot.send_message(
