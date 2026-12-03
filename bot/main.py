@@ -345,6 +345,34 @@ async def on_mode_button(cb: CallbackQuery):
         )
         await rt.out.toast(cb)
         return
+    if action == "how_to_test":
+        voice_step = (
+            "1. <b>Надиктуй мне голосовое прямо сюда</b> — расшифрую через Deepgram и сразу отвечу."
+            if rt.cfg.voice_ready
+            else "1. <b>Напиши мне любой вопрос прямо сюда</b> — проверишь, как отвечает мой мозг DeepSeek."
+        )
+        txt = (
+            "🧪 <b>Как проверить меня прямо сейчас (3 быстрых теста)</b>\n\n"
+            "<blockquote>"
+            f"{voice_step}\n\n"
+            "2. <b>Добавь меня в любую тестовую группу</b> и напиши там «привет» — "
+            "я сам пришлю тебе сюда кнопку «Сделать главным чатом команды».\n\n"
+            "3. <b>Нажми /health</b> — покажу живой пульс всех подключений, вики и среды работы."
+            "</blockquote>\n\n"
+            "Когда захочешь перевести меня с ноутбука на сервер 24/7 — просто напиши в чате агента: "
+            "<i>«Перенеси Сириуса на VPS»</i>."
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="💚 Показать пульс /health", callback_data="mode:health"),
+            InlineKeyboardButton(text="🎛 Пульт /signals", callback_data="mode:open_home"),
+        ]])
+        await rt.out.to("help").say(cb.message, txt, parse_mode="HTML", reply_markup=kb)
+        await rt.out.toast(cb)
+        return
+    if action == "health":
+        await rt.out.to("health").say(cb.message, _render_health_html(), parse_mode="HTML")
+        await rt.out.toast(cb)
+        return
     if action == "home":
         text, kb = render_signals_home()
     elif action == "grp" and len(parts) >= 3:
@@ -546,32 +574,40 @@ async def cmd_calls(message: Message):
     await rt.out.to("transcript").reply(message, "\n".join(lines), reply_markup=kb)
 
 
-@router.message(Command("health"))
-async def cmd_health(message: Message):
+def _render_health_html() -> str:
     assert rt is not None
-    if not await rt.access.is_team_member(rt.bot, message.from_user):
-        return
     h = rt.store.health_summary(24)
-    integrations = [
-        f"LLM: {'✅' if rt.llm.available else '⚪'}",
-        f"Доска ({rt.cfg.board_provider}): {'✅' if rt.board.is_configured() else '⚪'}",
-        f"Deepgram: {'✅' if rt.cfg.voice_ready else '⚪'}",
-        f"Fireflies: {'✅' if rt.cfg.fireflies_ready else '⚪'}",
-        f"Zoom: {'✅' if rt.cfg.zoom_ready else '⚪'}",
+    env_label = "💻 локально на компьютере" if sys.platform == "darwin" or sys.platform == "win32" else "☁️ сервер 24/7"
+    calls_ok = rt.cfg.fireflies_ready or rt.cfg.zoom_ready
+    status_lines = [
+        "• <b>Telegram</b> — ✅ на связи",
+        f"• <b>Мозг (DeepSeek)</b> — {'✅ готов' if rt.llm.available else '⚪ не подключён'}",
+        f"• <b>Голос (Deepgram)</b> — {'✅ готов' if rt.cfg.voice_ready else '⚪ подключается позже'}",
+        f"• <b>Трекер задач</b> — {'✅ ' + html.escape(rt.cfg.board_provider) if rt.board.is_configured() else '⚪ пока без доски'}",
+        f"• <b>Созвоны (Zoom / Fireflies)</b> — {'✅ подключены' if calls_ok else '⚪ подключаются позже'}",
+        f"• <b>Вики (Obsidian)</b> — ✅ готова ({h['wiki_nodes']} узлов, {h['wiki_edges']} связей)",
+        f"• <b>Среда работы</b> — {env_label}",
     ]
     lines = [
-        f"<b>Самочувствие {html.escape(rt.cfg.profile.bot_name)} (v{__version__})</b>",
+        f"💚 <b>Пульс {html.escape(rt.cfg.profile.bot_name)} (v{__version__})</b>",
         "",
-        " · ".join(integrations),
-        f"▪ Сообщений за 24 ч: <b>{h['messages_24h']}</b>",
-        f"▪ Обращений к модели за 24 ч: <b>{h['llm_calls_24h']}</b> (~${h['llm_usd_24h']:.3f})",
-        f"▪ Граф вики: <b>{h['wiki_nodes']}</b> узлов, <b>{h['wiki_edges']}</b> связей",
+        "<blockquote>" + "\n".join(status_lines) + "</blockquote>",
+        "",
+        f"▪ Сообщений за 24 ч: <b>{h['messages_24h']}</b> · запросов к модели: <b>{h['llm_calls_24h']}</b> (~${h['llm_usd_24h']:.3f})",
     ]
     if h["errors"]:
         lines.append("\n<b>Последние сбои:</b>")
         for e in h["errors"]:
             lines.append(f"• {e['ts'][11:16]} <code>{html.escape(e['kind'])}</code>: {html.escape((e['detail'] or '')[:100])}")
-    await rt.out.to("health").reply(message, "\n".join(lines))
+    return "\n".join(lines)
+
+
+@router.message(Command("health"))
+async def cmd_health(message: Message):
+    assert rt is not None
+    if not await rt.access.is_team_member(rt.bot, message.from_user):
+        return
+    await rt.out.to("health").reply(message, _render_health_html())
 
 
 # ==================== ОПЕРАЦИИ С ДОСКОЙ, ЧАТАМИ И СОЗВОНАМИ ====================
@@ -1315,10 +1351,15 @@ async def _send_first_launch_welcome(runtime: Runtime, bot_username: str) -> Non
         "а потом открыть всей команде.\n\n"
         "3. <b>Проверь меня прямо здесь</b> — задай любой вопрос текстом или голосом, я уже отвечаю."
     )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="✨ Что я умею", callback_data="mode:caps"),
-        InlineKeyboardButton(text="🎛 Пульт /signals", callback_data="mode:open_home"),
-    ]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="✨ Что я умею", callback_data="mode:caps"),
+            InlineKeyboardButton(text="🎛 Пульт /signals", callback_data="mode:open_home"),
+        ],
+        [
+            InlineKeyboardButton(text="🧪 Как меня проверить прямо сейчас", callback_data="mode:how_to_test"),
+        ],
+    ])
     try:
         await runtime.bot.send_message(
             cfg.owner_chat_id, text, parse_mode="HTML", reply_markup=kb
