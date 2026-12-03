@@ -299,6 +299,8 @@ class Brain:
         if not rows:
             return ""
         lines = ["[Справка о подключённых чатах Сириуса — актуальное состояние базы]"]
+        from . import projects as projects_mod
+        by_chat = {p["chat_id"]: p for p in projects_mod.list_projects(self.store) if p.get("chat_id")}
         for r in rows[:25]:
             title = r["title"] or str(r["chat_id"])
             status = r["status"] or "active"
@@ -307,7 +309,15 @@ class Brain:
                 msg_info = "сообщений в базе: 0 (в чате пока ничего не писали после подключения либо у бота нет доступа к сообщениям)"
             else:
                 msg_info = f"сообщений в базе: {cnt} (последнее {(r['last_ts'] or '')[:10]})"
-            lines.append(f"• {title} — статус: {status}; {msg_info}")
+            prof = by_chat.get(int(r["chat_id"]))
+            extra = ""
+            if prof:
+                cur = ", ".join(prof.get("curators") or []) or "не назначен"
+                card = f"{prof.get('board_card_code') or ''} {prof.get('board_card_title') or ''}".strip()
+                extra = f"; проект={prof['code']} ({prof.get('mode', 'quiet')}), главный: {cur}"
+                if card:
+                    extra += f", карточка: {card}"
+            lines.append(f"• {title} — статус: {status}{extra}; {msg_info}")
         return "\n".join(lines)
 
     async def _generate_with_stream(self, prompt: str, task_cls: str, out: outbox.Outbox,
