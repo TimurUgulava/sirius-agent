@@ -143,6 +143,8 @@ class Brain:
 
         placeholder = await out.to("qa").reply(message, "🧠 Секунду…")
         plan = await self._prepare(question, asker_name, chat_id)
+        if plan.route == "chat" and sees_closed and self._is_chat_status_question(question):
+            plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
         persona = prompts.build_persona(self.cfg.profile, is_owner=is_owner, asker_name=asker_name)
         used_sources: list[dict] = []
         pending_actions: list[dict] = []
@@ -214,6 +216,10 @@ class Brain:
                         used_sources.append({"kind": "wiki", "ref": node["rel_path"], "ts": node.get("updated", "")})
 
                 frag_txt = self._format_hits(hits, used_sources, wiki_out=wiki_chunks)
+                if sees_closed and self._is_chat_status_question(question):
+                    chats_snap = self._owner_chats_snapshot()
+                    if chats_snap:
+                        frag_txt = chats_snap + ("\n\n" + frag_txt if frag_txt else "")
                 prompt = prompts.MEMORY_QA_PROMPT.format(
                     persona=persona,
                     format_note=prompts.FORMAT_NOTE,
@@ -264,6 +270,45 @@ class Brain:
         snap = await asyncio.to_thread(self.board.load_snapshot, self._today())
         self.store.set_board_cache(self.board.serialize_snapshot(snap))
         return snap
+
+    def _is_chat_status_question(self, question: str) -> bool:
+        low = (question or "").casefold()
+        if re.search(
+            r"\b(?:чат\w*|групп\w*|проект\w*|подключ\w*|добавил\w*|сообщени\w*|молч\w*|не\s+види\w*|не\s+работа\w*)\b",
+            low,
+        ):
+            return True
+        q_norm = re.sub(r"[^a-zа-яё0-9]+", "", low.replace("ё", "е"))
+        if not q_norm:
+            return False
+        for c in self.store.list_chats():
+            title = (c.get("title") or "").casefold().replace("ё", "е")
+            for tok in re.findall(r"[a-zа-я0-9]{4,}", title):
+                if tok in q_norm:
+                    return True
+        return False
+
+    def _owner_chats_snapshot(self) -> str:
+        with self.store._lock:
+            rows = self.store.db.execute(
+                "SELECT c.chat_id, c.title, c.status, COUNT(m.msg_id) AS msg_cnt, MAX(m.ts) AS last_ts "
+                "FROM chats c LEFT JOIN messages m ON m.chat_id = c.chat_id "
+                "WHERE c.status != 'left' "
+                "GROUP BY c.chat_id ORDER BY msg_cnt DESC"
+            ).fetchall()
+        if not rows:
+            return ""
+        lines = ["[Справка о подключённых чатах Сириуса — актуальное состояние базы]"]
+        for r in rows[:25]:
+            title = r["title"] or str(r["chat_id"])
+            status = r["status"] or "active"
+            cnt = int(r["msg_cnt"] or 0)
+            if cnt == 0:
+                msg_info = "сообщений в базе: 0 (в чате пока ничего не писали после подключения либо у бота нет доступа к сообщениям)"
+            else:
+                msg_info = f"сообщений в базе: {cnt} (последнее {(r['last_ts'] or '')[:10]})"
+            lines.append(f"• {title} — статус: {status}; {msg_info}")
+        return "\n".join(lines)
 
     async def _generate_with_stream(self, prompt: str, task_cls: str, out: outbox.Outbox,
                                     placeholder, *, is_group: bool, allow_stream: bool) -> str:

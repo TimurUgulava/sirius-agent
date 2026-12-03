@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -19,10 +20,13 @@ FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("внутренний бренд ПромоСтраницы / ПромоСреда", re.compile(r"промостраниц|промосред|promo-wiki", re.I)),
     ("название агентства Медиасфера", re.compile(r"медиасфер", re.I)),
     ("клиентский проект Supreme", re.compile(r"\bsupreme\b|pharmatech", re.I)),
-    ("боевые ID чатов и владельца", re.compile(r"274799175|-1001312594377|-5154270528|5353348648")),
+    ("клиентский проект Zone51", re.compile(r"zone\s*51|зона\s*51|внут_zone", re.I)),
+    ("внутреннее демо Питерского Промпта", re.compile(r"demo_prompt|piterskiy-prompt|питерск\w+\s+промпт", re.I)),
+    ("внутренний путь сервера", re.compile(r"/home/neurotimur", re.I)),
+    ("боевые ID чатов и владельца", re.compile(r"274799175|-1001312594377|-5154270528|-1004439492687|5353348648")),
     ("боевые UUID компании/проекта YouGile", re.compile(r"406448b6-2255|5846c364-ab9d")),
     ("личные логины и фамилии команды", re.compile(
-        r"Svetlana_Pyshkar|KseniaUgulava|TinaKoval|maya_blum|konovalofa|karinanina|Redstrekoza|Anastasija_Sch|пушкарь|коваль|ло[м]тадзе|шарапов",
+        r"@timurugulava|Svetlana_Pyshkar|KseniaUgulava|TinaKoval|maya_blum|konovalofa|karinanina|Redstrekoza|Anastasija_Sch|пушкарь|коваль|ло[м]тадзе|шарапов",
         re.I,
     )),
     ("внутренний IP сервера", re.compile(r"144\.31\.226\.112")),
@@ -55,8 +59,24 @@ def scan(root: Path) -> list[str]:
     return findings
 
 
+def check_tracked_secrets(root: Path) -> list[str]:
+    """Убедиться, что секреты и боевые базы не попали в git-индекс."""
+    res = subprocess.run(
+        ["git", "ls-files"], cwd=str(root), text=True, capture_output=True, check=False
+    )
+    if res.returncode != 0:
+        return []
+    bad_names = {".env", "config.env", "team_profile.json"}
+    hits = []
+    for line in res.stdout.splitlines():
+        p = Path(line.strip())
+        if p.name in bad_names or p.suffix in {".sqlite3", ".db"} or (p.parts and p.parts[0] == "var"):
+            hits.append(f"{line} — секретный/локальный файл попал в git-индекс")
+    return hits
+
+
 def main() -> int:
-    hits = scan(PROJECT_DIR)
+    hits = check_tracked_secrets(PROJECT_DIR) + scan(PROJECT_DIR)
     if hits:
         print("🚨 Обнаружены внутренние данные или секреты:")
         for h in hits:

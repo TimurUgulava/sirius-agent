@@ -1,0 +1,13 @@
+{
+  "last_synced_tag": "v0.50.0",
+  "history": [
+    {
+      "tag": "v0.50.0",
+      "at": "2026-12-03T13:12:54.261311+00:00",
+      "private_commit": "d78c5ba",
+      "summary": "Роутер лички + справка о 0 сообщений, Zero-Leak Gate, update_cli.py и единое тегирование v0.50.0"
+    }
+  ],
+  "last_synced_at": "2026-12-03T13:12:54.261311+00:00",
+  "last_private_commit": "d78c5ba"
+}
