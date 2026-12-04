@@ -37,11 +37,22 @@ def _tg_call(token: str, method: str, params: dict | None = None) -> object:
     return body["result"]
 
 
-def _snapshot_offset(token: str) -> int:
+def _snapshot_offset(token: str, *, keep_recent_private_start: bool = False) -> int:
     _tg_call(token, "deleteWebhook", {"drop_pending_updates": "false"})
     updates = _tg_call(token, "getUpdates", {"timeout": 0})
     assert isinstance(updates, list)
-    return (updates[-1]["update_id"] + 1) if updates else 0
+    if not updates:
+        return 0
+    if keep_recent_private_start:
+        # Если пользователь уже открыл нового бота и нажал Start до генерации ссылки,
+        # не «съедаем» это событие — оставляем offset прямо на нём.
+        for upd in reversed(updates):
+            msg = upd.get("message") or {}
+            chat = msg.get("chat") or {}
+            text = (msg.get("text") or "").strip()
+            if chat.get("type") == "private" and text.startswith("/start"):
+                return int(upd["update_id"])
+    return int(updates[-1]["update_id"]) + 1
 
 
 def _set_bot_avatar(token: str) -> bool:
@@ -79,7 +90,7 @@ def prepare_owner(cfg: config.Config) -> int:
     me = _tg_call(cfg.tg_bot_token, "getMe")
     assert isinstance(me, dict)
     avatar_set = _set_bot_avatar(cfg.tg_bot_token)
-    offset = _snapshot_offset(cfg.tg_bot_token)
+    offset = _snapshot_offset(cfg.tg_bot_token, keep_recent_private_start=True)
     pin = f"SIRIUS-{secrets.randbelow(9000) + 1000}"
     st = store_mod.Store(cfg.db_path)
     st.kv_set("pair:pin", pin)

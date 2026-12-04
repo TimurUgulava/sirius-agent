@@ -296,6 +296,17 @@ def run_tests() -> int:
         sent_cids = [c for _, c, _ in f_out.sent]
         check(esc_r == ["alphaclient:escalate:Мария"] and curator_uid in sent_cids and owner_uid in sent_cids,
               "публичный Сириус: эскалация в 11:00 куратору и копия владельцу")
+
+        # 11. Регрессионный тест: Store.list_chats() и Brain._is_chat_status_question (route='chat')
+        chats_list = st_p.list_chats()
+        check(isinstance(chats_list, list) and len(chats_list) >= 1,
+              "Store.list_chats() возвращает список подключённых чатов")
+        from sirius import answer as answer_mod
+        brain_test = answer_mod.Brain(cfg, st_p, _FakeLLM([]), wm, None, None)
+        check(brain_test._is_chat_status_question("А чего тебе не хватает для того, чтобы начать?") is False,
+              "Brain._is_chat_status_question не падает на свободном вопросе владельца")
+        check(brain_test._is_chat_status_question("Что сейчас происходит в чате Проект Альфа?") is True,
+              "Brain._is_chat_status_question распознаёт вопрос по подключённому чату")
         st_p.close()
 
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")

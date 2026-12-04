@@ -17,7 +17,16 @@ if str(PROJECT_DIR) not in sys.path:
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
@@ -1521,6 +1530,45 @@ async def _send_first_launch_welcome(runtime: Runtime, bot_username: str) -> Non
         log.warning("Не удалось отправить приветствие владельцу: %s", e)
 
 
+async def _register_bot_commands(runtime: Runtime) -> None:
+    """Регистрирует меню слэш-команд в Telegram (кнопка Меню и подсказки по «/»)."""
+    owner_cmds = [
+        BotCommand(command="signals", description="Пульт функций и режимов работы"),
+        BotCommand(command="help", description="Памятка и список всех команд"),
+        BotCommand(command="health", description="Пульс бота и статус подключений"),
+        BotCommand(command="chats", description="Подключённые чаты и проекты"),
+        BotCommand(command="summary", description="Вечерние итоги дня сейчас"),
+        BotCommand(command="report", description="Утренний срез по доске задач"),
+        BotCommand(command="ingest", description="Разобрать переписку дня в вики"),
+        BotCommand(command="lint", description="Проверить граф знаний и вики"),
+        BotCommand(command="people", description="Кто из команды подключил личку"),
+        BotCommand(command="calls", description="Созвоны и протоколы встреч"),
+    ]
+    group_cmds = [
+        BotCommand(command="help", description="Что умеет бот и как к нему обращаться"),
+        BotCommand(command="summary", description="Итоги дня по рабочим чатам"),
+        BotCommand(command="report", description="Задачи на сегодня"),
+        BotCommand(command="chats", description="Подключённые чаты команды"),
+        BotCommand(command="health", description="Статус бота"),
+    ]
+    default_cmds = [
+        BotCommand(command="signals", description="Пульт функций и режимов работы"),
+        BotCommand(command="help", description="Памятка и список всех команд"),
+        BotCommand(command="health", description="Пульс бота и статус подключений"),
+        BotCommand(command="chats", description="Подключённые чаты и проекты"),
+        BotCommand(command="summary", description="Итоги дня сейчас"),
+    ]
+    try:
+        await runtime.bot.set_my_commands(default_cmds, scope=BotCommandScopeDefault())
+        await runtime.bot.set_my_commands(group_cmds, scope=BotCommandScopeAllGroupChats())
+        if runtime.cfg.owner_chat_id:
+            await runtime.bot.set_my_commands(
+                owner_cmds, scope=BotCommandScopeChat(chat_id=runtime.cfg.owner_chat_id)
+            )
+    except Exception as e:  # noqa: BLE001
+        log.warning("Не удалось зарегистрировать меню команд: %s", e)
+
+
 async def main() -> None:
     global rt
     cfg = config_mod.load(PROJECT_DIR)
@@ -1533,6 +1581,7 @@ async def main() -> None:
     sched = setup_scheduler(rt)
     sched.start()
     log.info("Запущен @%s (v%s) · команда=%s · доска=%s", me.username, __version__, cfg.profile.team_name, cfg.board_provider)
+    await _register_bot_commands(rt)
     await _send_first_launch_welcome(rt, me.username or "")
     try:
         await dp.start_polling(rt.bot, allowed_updates=dp.resolve_used_update_types())

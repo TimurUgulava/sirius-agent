@@ -341,6 +341,17 @@ class Store:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_chats(self, *, include_left: bool = False) -> list[dict]:
+        """Возвращает список зарегистрированных чатов (по умолчанию без покинутых)."""
+        with self._lock:
+            if include_left:
+                rows = self.db.execute("SELECT * FROM chats ORDER BY added_ts ASC").fetchall()
+            else:
+                rows = self.db.execute(
+                    "SELECT * FROM chats WHERE status != 'left' ORDER BY added_ts ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
     # --- люди и допуски ---
 
     def touch_person(self, user_id: int, username: str | None, name: str,
