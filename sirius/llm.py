@@ -260,6 +260,7 @@ class LLM:
                 headers={
                     "Authorization": f"Bearer {self.api_key}",
                     "Content-Type": "application/json",
+                    "Connection": "close",
                 },
             )
             acc: list[str] = []
@@ -289,7 +290,8 @@ class LLM:
                 loop.call_soon_threadsafe(queue.put_nowait, ("done", ("".join(acc).strip(), usage)))
             except Exception as e:
                 partial = "".join(acc)
-                err = StreamBroken(str(e), partial=partial) if partial else EngineError(str(e))
+                # Всегда отдаём StreamBroken, чтобы _generate_with_stream переключил вызов на защищённый run() с ретраями
+                err = StreamBroken(str(e), partial=partial)
                 loop.call_soon_threadsafe(queue.put_nowait, ("err", err))
 
         t0 = time.monotonic()
