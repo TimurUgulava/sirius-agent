@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from contextvars import ContextVar
+import http.client
 import json
 import logging
 import time
@@ -164,31 +165,53 @@ class LLM:
             headers={
                 "Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json",
+                "Connection": "close",
             },
         )
         last_err: Exception | None = None
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as r:
-                    body = json.load(r)
+                    raw_bytes = r.read()
+                body = json.loads(raw_bytes.decode("utf-8"))
                 msg = body["choices"][0]["message"]
                 text = (msg.get("content") or "").strip()
                 return text, (body.get("usage") or {})
+            except http.client.IncompleteRead as e:
+                # DeepSeek иногда закрывает chunked-поток без завершающего 0-чанка,
+                # хотя полный валидный JSON уже в e.partial — пробуем разобрать сразу.
+                partial = getattr(e, "partial", b"") or b""
+                if partial:
+                    try:
+                        body = json.loads(partial.decode("utf-8"))
+                        msg = body["choices"][0]["message"]
+                        text = (msg.get("content") or "").strip()
+                        if text:
+                            return text, (body.get("usage") or {})
+                    except Exception:
+                        pass
+                last_err = e
+                log.warning("LLM оборвал связь (IncompleteRead, %d байт, попытка %d/3) — повторяю", len(partial), attempt + 1)
+                if attempt < 2:
+                    time.sleep(1.0 + attempt)
+                    continue
+                raise EngineError(f"Сбой обращения к модели: {e}") from None
             except urllib.error.HTTPError as e:
                 raw = e.read()[:300].decode("utf-8", "replace")
-                if e.code in (429, 500, 502, 503, 504) and attempt == 0:
-                    time.sleep(2)
+                if e.code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(1.5 + attempt)
                     continue
                 raise EngineError(f"LLM HTTP {e.code}: {raw}") from None
             except TimeoutError as e:
                 last_err = e
-                if attempt == 0:
+                if attempt < 2:
                     continue
                 raise EngineTimeoutError(f"Тайм-аут модели ({timeout} с)") from None
-            except (urllib.error.URLError, OSError, ValueError, KeyError, IndexError) as e:
+            except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, KeyError, IndexError) as e:
                 last_err = e
-                if attempt == 0:
-                    time.sleep(1.5)
+                log.warning("LLM сбой (%s, попытка %d/3) — повторяю", type(e).__name__, attempt + 1)
+                if attempt < 2:
+                    time.sleep(1.0 + attempt)
                     continue
                 raise EngineError(f"Сбой обращения к модели: {e}") from None
         raise EngineError(f"Сбой обращения к модели: {last_err}")

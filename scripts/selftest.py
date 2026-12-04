@@ -333,6 +333,51 @@ def run_tests() -> int:
         check("Подключённых групповых чатов сейчас: 0" in snap_zero,
               "_owner_chats_snapshot при 0 чатах возвращает справку, а не пустую строку")
         empty_st.close()
+
+        # 13. Устойчивость LLM к http.client.IncompleteRead (полный partial + ретрай на обрывке)
+        import http.client
+        import urllib.request as _ur
+        from sirius import llm as llm_mod
+
+        valid_payload = json.dumps({
+            "choices": [{"message": {"content": "Ответ из partial"}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        }).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, data: bytes | None = None, err: Exception | None = None):
+                self._data = data
+                self._err = err
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                if self._err:
+                    raise self._err
+                return self._data
+
+        orig_urlopen = _ur.urlopen
+        try:
+            llm_inst = llm_mod.LLM("test-key", store=st_p)
+            # А: IncompleteRead с валидным JSON в partial — ответ восстанавливается мгновенно
+            _ur.urlopen = lambda req, timeout=30: _FakeResp(err=http.client.IncompleteRead(valid_payload))
+            txt_p, _ = llm_inst._sync_call("hi", "deepseek-chat", 100, 10)
+            check(txt_p == "Ответ из partial", "LLM восстанавливает полный JSON из IncompleteRead.partial")
+
+            # Б: IncompleteRead с обрывком на 1-й попытке → успешный ретрай на 2-й
+            calls = {"n": 0}
+            def _flaky(req, timeout=30):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return _FakeResp(err=http.client.IncompleteRead(b'{"choices": ['))
+                return _FakeResp(data=valid_payload)
+            _ur.urlopen = _flaky
+            txt_r, _ = llm_inst._sync_call("hi", "deepseek-chat", 100, 10)
+            check(txt_r == "Ответ из partial" and calls["n"] == 2,
+                  "LLM автоматически повторяет запрос после обрыва IncompleteRead")
+        finally:
+            _ur.urlopen = orig_urlopen
         st_p.close()
 
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
