@@ -944,6 +944,25 @@ async def handle_zoom_request(message: Message, text: str, *, force: bool = Fals
     return True
 
 
+@router.message(Command("reminders"))
+async def cmd_reminders(message: Message):
+    assert rt is not None
+    if not await rt.access.is_team_member(rt.bot, message.from_user):
+        return
+    from sirius import reminders
+    await reminders.try_handle(
+        rt.store, rt.out, rt.llm, message, "/reminders",
+        owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
+    )
+
+
+@router.callback_query(F.data.startswith("rem:"))
+async def on_reminder_button(cb: CallbackQuery):
+    assert rt is not None
+    from sirius import reminders
+    await reminders.handle_callback(rt.store, rt.out, cb, owner_id=rt.cfg.owner_chat_id, tz=rt.tz)
+
+
 @router.callback_query(F.data.startswith("zo:force:"))
 async def on_zoom_force(cb: CallbackQuery):
     assert rt is not None
@@ -998,7 +1017,12 @@ async def on_voice_message(message: Message):
         called, cleaned = _mentioned_bot(transcript, bot_me.username or "", rt.cfg.profile.bot_name)
         is_reply_to_bot = bool(message.reply_to_message and message.reply_to_message.from_user and message.reply_to_message.from_user.id == bot_me.id)
         if called or is_reply_to_bot:
-            from sirius import project_live
+            from sirius import project_live, reminders
+            if await reminders.try_handle(
+                rt.store, rt.out, rt.llm, message, cleaned,
+                owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
+            ):
+                return
             if await project_live.handle_command_or_feedback(
                 rt.store, rt.out, rt.llm, rt.cfg, message, cleaned,
                 bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(u),
@@ -1102,7 +1126,12 @@ async def on_text_message(message: Message):
                 return
 
     if called or is_reply_to_bot:
-        from sirius import project_live
+        from sirius import project_live, reminders
+        if await reminders.try_handle(
+            rt.store, rt.out, rt.llm, message, cleaned,
+            owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
+        ):
+            return
         if await project_live.handle_command_or_feedback(
             rt.store, rt.out, rt.llm, rt.cfg, message, cleaned,
             bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(u),
@@ -1143,7 +1172,12 @@ async def process_private_turn(message: Message, text: str, author: str) -> None
     if await handle_zoom_request(message, text):
         return
 
-    from sirius import project_live
+    from sirius import project_live, reminders
+    if await reminders.try_handle(
+        rt.store, rt.out, rt.llm, message, text,
+        owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
+    ):
+        return
     bot_me = await rt.bot.get_me()
     if await project_live.handle_command_or_feedback(
         rt.store, rt.out, rt.llm, rt.cfg, message, text,
@@ -1207,7 +1241,7 @@ async def process_team_turn(message: Message, text: str, author: str) -> None:
     bot_me = await rt.bot.get_me()
     if await project_live.handle_command_or_feedback(
         rt.store, rt.out, rt.llm, rt.cfg, message, text,
-        bot_id=bot_me.id, tz=rt.tz, is_owner=is_owner,
+        bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(message.from_user),
     ):
         return
     await rt.brain.answer(
@@ -1459,6 +1493,17 @@ async def run_project_digest_job(slot: str) -> None:
         log.exception("Ошибка расписания активных проектов (%s)", slot)
 
 
+async def run_reminders_job() -> None:
+    assert rt is not None
+    from sirius import reminders
+    try:
+        sent = await reminders.tick_due(rt.store, rt.out, tz=rt.tz)
+        if sent:
+            log.info("Напоминания отправлены: %s", ", ".join(sent))
+    except Exception:
+        log.exception("Ошибка тикера напоминаний")
+
+
 def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     sched = AsyncIOScheduler(timezone=runtime.tz)
     mh, mm = _parse_hm(runtime.cfg.profile.morning_time, (9, 0))
@@ -1472,6 +1517,8 @@ def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     sched.add_job(run_wiki_ingest, CronTrigger(hour=wh, minute=wm, timezone=runtime.tz), id="wiki_ingest")
     sched.add_job(refresh_board_cache_job, IntervalTrigger(minutes=10), id="board_live")
     sched.add_job(poll_fireflies_job, IntervalTrigger(minutes=5), id="fireflies_poll")
+    sched.add_job(run_reminders_job, CronTrigger(minute="*", timezone=runtime.tz),
+                  id="reminders_tick", coalesce=True, max_instances=1, misfire_grace_time=55)
     return sched
 
 
@@ -1539,6 +1586,7 @@ async def _register_bot_commands(runtime: Runtime) -> None:
         BotCommand(command="help", description="Памятка и список всех команд"),
         BotCommand(command="health", description="Пульс бота и статус подключений"),
         BotCommand(command="chats", description="Подключённые чаты и проекты"),
+        BotCommand(command="reminders", description="Активные напоминания"),
         BotCommand(command="summary", description="Вечерние итоги дня сейчас"),
         BotCommand(command="report", description="Утренний срез по доске задач"),
         BotCommand(command="ingest", description="Разобрать переписку дня в вики"),
@@ -1551,6 +1599,7 @@ async def _register_bot_commands(runtime: Runtime) -> None:
         BotCommand(command="summary", description="Итоги дня по рабочим чатам"),
         BotCommand(command="report", description="Задачи на сегодня"),
         BotCommand(command="chats", description="Подключённые чаты команды"),
+        BotCommand(command="reminders", description="Напоминания этого чата"),
         BotCommand(command="health", description="Статус бота"),
     ]
     default_cmds = [
@@ -1558,6 +1607,7 @@ async def _register_bot_commands(runtime: Runtime) -> None:
         BotCommand(command="help", description="Памятка и список всех команд"),
         BotCommand(command="health", description="Пульс бота и статус подключений"),
         BotCommand(command="chats", description="Подключённые чаты и проекты"),
+        BotCommand(command="reminders", description="Активные напоминания"),
         BotCommand(command="summary", description="Итоги дня сейчас"),
     ]
     try:

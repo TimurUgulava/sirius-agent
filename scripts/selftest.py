@@ -380,6 +380,73 @@ def run_tests() -> int:
             _ur.urlopen = orig_urlopen
         st_p.close()
 
+        # 14. Напоминания в чатах и личке (строго по календарю, @username, кнопки, перенос)
+        import asyncio as _aio
+        from types import SimpleNamespace as _NS
+        from zoneinfo import ZoneInfo as _ZI
+        from sirius import modes as _modes, outbox as _outbox, reminders as _rem
+
+        async def _test_reminders():
+            st_r = store_mod.Store(Path(tmp) / "rem.sqlite3")
+            mt_r = _modes.Modes(st_r, owner_id=9001)
+            sent_log: list[dict] = []
+            edit_log: list[dict] = []
+            mid_box = [100]
+
+            class _FakeRemBot:
+                async def send_message(self, chat_id, text, **kw):
+                    mid_box[0] += 1
+                    rec = {"chat_id": chat_id, "text": text, "message_id": mid_box[0], **kw}
+                    sent_log.append(rec)
+                    return _NS(message_id=mid_box[0], chat=_NS(id=chat_id), text=text, html_text=text)
+
+                async def edit_message_text(self, text, chat_id=None, message_id=None, **kw):
+                    edit_log.append({"chat_id": chat_id, "message_id": message_id, "text": text, **kw})
+                    return _NS(message_id=message_id, chat=_NS(id=chat_id), text=text)
+
+            out_r = _outbox.Outbox(_FakeRemBot(), st_r, mt_r)
+            tz_r = _ZI("Europe/Moscow")
+            chat_g = -100555666
+            st_r.register_chat(chat_g, "Проект Альфа", "active")
+            st_r.touch_person(2001, "alex_dev", "Алексей", private_ok=True)
+            now_f = datetime(2026, 12, 4, 10, 20, tzinfo=tz_r)
+
+            msg_g = _NS(
+                chat=_NS(id=chat_g, type="supergroup", title="Проект Альфа"),
+                from_user=_NS(id=2001, first_name="Алексей", last_name="", username="alex_dev", is_bot=False),
+                text="Напоминай каждый понедельник в 10:00 проверять отчёт",
+                message_id=55,
+                reply_to_message=None,
+            )
+            ok_h = await _rem.try_handle(st_r, out_r, None, msg_g, msg_g.text, owner_id=9001, tz=tz_r, now=now_f)
+            check(ok_h is True, "reminders(public): просьба в чате создаёт регулярное напоминание")
+            check(_rem.looks_like_reminder("Напомни, о чём мы договорились вчера") is False,
+                  "reminders(public): вопрос к памяти не перехватывается")
+            rems = st_r.list_reminders(chat_id=chat_g, status="active")
+            check(len(rems) == 1 and rems[0]["schedule_kind"] == "weekly" and rems[0]["weekdays"] == [0],
+                  "reminders(public): weekly расписание сохранено в БД")
+
+            fired = await _rem.tick_due(st_r, out_r, tz=tz_r, now=datetime(2026, 12, 7, 10, 0, 5, tzinfo=tz_r))
+            check(len(fired) == 1 and "@alex_dev" in sent_log[-1]["text"],
+                  "reminders(public): тикер доставляет напоминание в чат с @username")
+            rem_id = rems[0]["id"]
+            cb_tom = _NS(
+                id="cb1", data=f"rem:{rem_id}:tomorrow",
+                from_user=_NS(id=2001, first_name="Алексей", username="alex_dev", is_bot=False),
+                message=_NS(chat=_NS(id=chat_g), message_id=sent_log[-1]["message_id"],
+                            text=sent_log[-1]["text"], html_text=sent_log[-1]["text"]),
+                answer=lambda *a, **k: _aio.sleep(0),
+            )
+            await _rem.handle_callback(st_r, out_r, cb_tom, owner_id=9001, tz=tz_r,
+                                       now=datetime(2026, 12, 7, 10, 1, tzinfo=tz_r))
+            r_after = st_r.get_reminder(rem_id)
+            check(r_after["override_run_ts"] is not None
+                  and datetime.fromisoformat(r_after["next_run_ts"]).astimezone(tz_r).date().isoformat() == "2026-12-14",
+                  "reminders(public): кнопка «На завтра» ставит override без поломки понедельничного графика")
+            st_r.close()
+
+        _aio.run(_test_reminders())
+
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1
 

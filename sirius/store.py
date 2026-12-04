@@ -193,6 +193,32 @@ CREATE TABLE IF NOT EXISTS board_cache (
     payload TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id INTEGER NOT NULL,
+    source_chat_id INTEGER NOT NULL,
+    author_id INTEGER NOT NULL,
+    author_name TEXT NOT NULL,
+    target_id INTEGER,
+    target_name TEXT,
+    target_username TEXT,
+    text TEXT NOT NULL,
+    schedule_kind TEXT NOT NULL
+        CHECK (schedule_kind IN ('once', 'daily', 'weekdays', 'weekly', 'monthly')),
+    weekdays TEXT,
+    day_of_month INTEGER,
+    time_hm TEXT NOT NULL,
+    next_run_ts TEXT NOT NULL,
+    override_run_ts TEXT,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'done', 'cancelled')),
+    last_sent_ts TEXT,
+    msg_ids TEXT NOT NULL DEFAULT '[]',
+    created_ts TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders (status, next_run_ts);
+CREATE INDEX IF NOT EXISTS idx_reminders_chat ON reminders (chat_id, status);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     body,
     src UNINDEXED,
@@ -834,3 +860,168 @@ class Store:
             "wiki_edges": edges,
             "errors": [dict(r) for r in errs],
         }
+
+    # --- Напоминания в чатах и личке ---
+
+    @staticmethod
+    def _unpack_reminder(row) -> dict | None:
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            d["weekdays"] = json.loads(d["weekdays"]) if d.get("weekdays") else []
+        except ValueError:
+            d["weekdays"] = []
+        try:
+            d["msg_ids"] = json.loads(d["msg_ids"]) if d.get("msg_ids") else []
+        except ValueError:
+            d["msg_ids"] = []
+        return d
+
+    def add_reminder(
+        self,
+        *,
+        chat_id: int,
+        source_chat_id: int,
+        author_id: int,
+        author_name: str,
+        target_id: int | None,
+        target_name: str | None,
+        target_username: str | None,
+        text: str,
+        schedule_kind: str,
+        weekdays: list[int] | None,
+        day_of_month: int | None,
+        time_hm: str,
+        next_run_ts: str,
+        now_utc: datetime | None = None,
+    ) -> dict:
+        created = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+        wd_json = json.dumps(sorted({int(x) for x in (weekdays or []) if 0 <= int(x) <= 6}))
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO reminders (chat_id, source_chat_id, author_id, author_name, "
+                "target_id, target_name, target_username, text, schedule_kind, weekdays, "
+                "day_of_month, time_hm, next_run_ts, override_run_ts, status, last_sent_ts, "
+                "msg_ids, created_ts) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,'active',NULL,'[]',?)",
+                (
+                    int(chat_id), int(source_chat_id), int(author_id), str(author_name or ""),
+                    int(target_id) if target_id is not None else None,
+                    target_name or None,
+                    (target_username or "").lstrip("@") or None,
+                    str(text).strip(),
+                    schedule_kind,
+                    wd_json,
+                    int(day_of_month) if day_of_month is not None else None,
+                    time_hm,
+                    next_run_ts,
+                    created,
+                ),
+            )
+            self.db.commit()
+            row = self.db.execute("SELECT * FROM reminders WHERE id=?", (cur.lastrowid,)).fetchone()
+            return self._unpack_reminder(row)
+
+    def get_reminder(self, rid: int) -> dict | None:
+        with self._lock:
+            row = self.db.execute("SELECT * FROM reminders WHERE id=?", (int(rid),)).fetchone()
+            return self._unpack_reminder(row)
+
+    def list_reminders(
+        self,
+        *,
+        chat_id: int | None = None,
+        author_id: int | None = None,
+        target_id: int | None = None,
+        status: str | None = "active",
+    ) -> list[dict]:
+        clauses, params = [], []
+        if status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        if chat_id is not None:
+            clauses.append("chat_id=?")
+            params.append(int(chat_id))
+        if author_id is not None and target_id is not None and author_id == target_id:
+            clauses.append("(author_id=? OR target_id=?)")
+            params.extend([int(author_id), int(target_id)])
+        else:
+            if author_id is not None:
+                clauses.append("author_id=?")
+                params.append(int(author_id))
+            if target_id is not None:
+                clauses.append("target_id=?")
+                params.append(int(target_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            rows = self.db.execute(
+                f"SELECT * FROM reminders {where} ORDER BY COALESCE(override_run_ts, next_run_ts), id",
+                params,
+            ).fetchall()
+            return [self._unpack_reminder(r) for r in rows]
+
+    def due_reminders(self, now_utc_iso: str) -> list[dict]:
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM reminders WHERE status='active' "
+                "AND (next_run_ts <= ? OR (override_run_ts IS NOT NULL AND override_run_ts <= ?)) "
+                "ORDER BY id",
+                (now_utc_iso, now_utc_iso),
+            ).fetchall()
+            return [self._unpack_reminder(r) for r in rows]
+
+    def update_reminder(self, rid: int, **fields) -> dict | None:
+        allowed = {
+            "chat_id", "target_id", "target_name", "target_username", "text",
+            "schedule_kind", "weekdays", "day_of_month", "time_hm",
+            "next_run_ts", "override_run_ts", "status", "last_sent_ts", "msg_ids",
+        }
+        sets, params = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "weekdays" and isinstance(v, (list, tuple, set)):
+                v = json.dumps(sorted({int(x) for x in v if 0 <= int(x) <= 6}))
+            elif k == "msg_ids" and isinstance(v, list):
+                v = json.dumps(v[-12:])
+            sets.append(f"{k}=?")
+            params.append(v)
+        if not sets:
+            return self.get_reminder(rid)
+        params.append(int(rid))
+        with self._lock:
+            self.db.execute(f"UPDATE reminders SET {', '.join(sets)} WHERE id=?", params)
+            self.db.commit()
+            row = self.db.execute("SELECT * FROM reminders WHERE id=?", (int(rid),)).fetchone()
+            return self._unpack_reminder(row)
+
+    def append_reminder_msg(self, rid: int, chat_id: int, msg_id: int) -> None:
+        with self._lock:
+            row = self.db.execute("SELECT msg_ids FROM reminders WHERE id=?", (int(rid),)).fetchone()
+            if not row:
+                return
+            try:
+                pairs = json.loads(row["msg_ids"] or "[]")
+            except ValueError:
+                pairs = []
+            pair = [int(chat_id), int(msg_id)]
+            if pair not in pairs:
+                pairs.append(pair)
+            self.db.execute(
+                "UPDATE reminders SET msg_ids=? WHERE id=?",
+                (json.dumps(pairs[-12:]), int(rid)),
+            )
+            self.db.commit()
+
+    def find_reminder_by_msg(self, chat_id: int, msg_id: int) -> dict | None:
+        target = [int(chat_id), int(msg_id)]
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT * FROM reminders WHERE msg_ids LIKE ? ORDER BY id DESC LIMIT 30",
+                (f"%{int(msg_id)}%",),
+            ).fetchall()
+            for r in rows:
+                d = self._unpack_reminder(r)
+                if d and target in (d.get("msg_ids") or []):
+                    return d
+            return None
