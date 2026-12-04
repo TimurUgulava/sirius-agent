@@ -89,6 +89,7 @@ class ProjectItems:
         project: str,
         item_id: int,
         *,
+        title: str | None = ...,  # type: ignore[assignment]
         owner: str | None = ...,  # type: ignore[assignment]
         waiting_for: str | None = ...,  # type: ignore[assignment]
         due: date | str | None = ...,  # type: ignore[assignment]
@@ -100,6 +101,10 @@ class ProjectItems:
         if not row:
             return None
         changes: dict[str, object] = {}
+        if title is not ...:
+            val = " ".join((title or "").split()).strip(" .")[:120]
+            if val and val != row.get("title"):
+                changes["title"] = val
         if owner is not ...:
             val = (owner or "").strip()[:40] or None
             if val != row.get("owner"):
@@ -120,7 +125,8 @@ class ProjectItems:
             return row
         now = datetime.now(timezone.utc)
         mv = movement_ts.isoformat() if isinstance(movement_ts, datetime) else (str(movement_ts) if movement_ts else now.isoformat())
-        changes["last_movement"] = mv
+        prev_mv = str(row.get("last_movement") or "")
+        changes["last_movement"] = max(prev_mv, mv) if prev_mv else mv
         changes["revision"] = int(row["revision"]) + 1
         cols = ", ".join(f"{k}=?" for k in changes)
         with self.store._lock, self.store.db:

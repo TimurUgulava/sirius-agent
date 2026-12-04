@@ -100,6 +100,8 @@ class LLM:
     def _pick_model(self, task_class: str, think: bool | None = None) -> tuple[str, int]:
         if task_class in ("prep", "intent", "greeting", "chitchat"):
             return self.fast_model, 1500
+        if task_class == "project_sync":
+            return (self.deep_model if think is not False else self.fast_model), 16384
         if task_class == "qa_fast" and not think:
             return self.fast_model, 4096
         if task_class in ("qa_deep", "protocol", "wiki"):
@@ -176,6 +178,8 @@ class LLM:
                 body = json.loads(raw_bytes.decode("utf-8"))
                 msg = body["choices"][0]["message"]
                 text = (msg.get("content") or "").strip()
+                if not text:
+                    raise EngineError("Модель вернула пустой ответ (finish_reason=length)")
                 return text, (body.get("usage") or {})
             except http.client.IncompleteRead as e:
                 # DeepSeek иногда закрывает chunked-поток без завершающего 0-чанка,
@@ -204,7 +208,7 @@ class LLM:
                 raise EngineError(f"LLM HTTP {e.code}: {raw}") from None
             except TimeoutError as e:
                 last_err = e
-                if attempt < 2:
+                if timeout < 30 and attempt == 0:
                     continue
                 raise EngineTimeoutError(f"Тайм-аут модели ({timeout} с)") from None
             except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, KeyError, IndexError) as e:

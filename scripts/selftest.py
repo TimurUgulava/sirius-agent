@@ -295,6 +295,25 @@ def run_tests() -> int:
               and any("Применил:" in t for t in edited),
               "публичный Сириус: после «Применить» дело обновляется и подтверждается")
 
+        # v0.56.1: project_sync (deep_model + 16K), смена title и снятие waiting_for, гибкие роли со словом «ведёт»
+        from sirius.llm import LLM as _PubLLM
+        _p_llm = _PubLLM("sk-test")
+        _m_sync, _tok_sync = _p_llm._pick_model("project_sync", think=True)
+        check(_m_sync == _p_llm.deep_model and _tok_sync >= 16384,
+              "публичный Сириус: project_sync включает deep_model с бюджетом >= 16K")
+        pi_mod.ProjectItems(st_p).update("alphaclient", p_items[0]["id"], waiting_for="клиент")
+        pi_mod.ProjectItems(st_p).update("alphaclient", p_items[0]["id"], title="Получить ОС клиента по текстам", waiting_for=None)
+        _upd_p = pi_mod.ProjectItems(st_p).get("alphaclient", p_items[0]["id"])
+        check(_upd_p["title"] == "Получить ОС клиента по текстам" and _upd_p["waiting_for"] is None,
+              "публичный Сириус: ProjectItems.update поддерживает title и снятие waiting_for")
+        roles_msg = _S(chat=_S(id=proj_cid, type="supergroup"), from_user=rep_msg.from_user, message_id=109, reply_to_message=None)
+        ok_r_pub = asyncio.run(project_live.handle_command_or_feedback(
+            st_p, f_out, f_llm, cfg, roles_msg, "роли: Иван ведёт клиента, Мария — куратор",
+            bot_id=9999, tz=tz, is_owner=False,
+        ))
+        check(ok_r_pub and "Иван ведёт клиента" in projects_mod.get_project_roles(st_p, "alphaclient"),
+              "публичный Сириус: команда «роли: …» со словом «ведёт» сохраняет roles_note без перехвата парсером")
+
         # Эскалация куратору в 11:00 + дубль владельцу (будущий срок не эскалируется раньше времени)
         with st_p._lock, st_p.db:
             st_p.db.execute("UPDATE project_items SET last_movement=? WHERE id=?",

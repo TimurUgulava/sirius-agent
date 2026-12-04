@@ -236,6 +236,9 @@ class Brain:
                 frag_txt = self._format_hits(hits, used_sources, wiki_out=wiki_chunks)
                 if project_prof:
                     proj_blocks: list[str] = []
+                    roles_txt = projects_mod.get_project_roles(self.store, project_prof["code"])
+                    if roles_txt:
+                        proj_blocks.append(f"[Роли в проекте {projects_mod.display_title(project_prof)}]\n{roles_txt}")
                     open_rows = pi_mod.ProjectItems(self.store).list(project_prof["code"], status="open")
                     if open_rows:
                         p_lines = [f"[Открытые дела проекта {projects_mod.display_title(project_prof)} ({len(open_rows)})]"]
@@ -245,14 +248,23 @@ class Brain:
                                 ln += f" · {r['owner']}"
                             if r.get("due"):
                                 ln += f" · до {r['due']}"
+                            if r.get("waiting_for"):
+                                ln += f" · ждём: {r['waiting_for']}"
+                            if r.get("details"):
+                                last_note = str(r["details"]).strip().splitlines()[-1][:200]
+                                ln += f" · статус: {last_note}"
                             p_lines.append(ln)
                         proj_blocks.append("\n".join(p_lines))
                     recent_p = self.store.recent_messages(chat_id, limit=25)
                     if recent_p:
+                        from . import project_live as pl_mod
+                        known_p, by_uid_p, by_un_p = pl_mod._people_index(self.store, project_prof["code"])
                         c_lines = ["[Последние сообщения этого проектного чата]"]
                         for r in recent_p:
                             if (r.get("text") or "").strip():
-                                c_lines.append(f"[{(r.get('ts') or '')[:16].replace('T', ' ')}] {r['user']}: {r['text'][:350]}")
+                                who = pl_mod._resolve_author(r, by_uid_p, by_un_p, known_p)
+                                body = pl_mod._resolve_mentions(r["text"][:1500], by_un_p)
+                                c_lines.append(f"[{(r.get('ts') or '')[:16].replace('T', ' ')}] {who}: {body}")
                         if len(c_lines) > 1:
                             proj_blocks.append("\n".join(c_lines))
                     if proj_blocks:

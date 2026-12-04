@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS messages (
     kind TEXT DEFAULT 'text',
     text TEXT,
     has_link INTEGER DEFAULT 0,
+    reply_to_msg_id INTEGER,
     PRIMARY KEY (chat_id, msg_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages (chat_id, ts);
@@ -257,6 +258,9 @@ class Store:
             self.db.execute("PRAGMA journal_mode=WAL;")
             self.db.execute("PRAGMA synchronous=NORMAL;")
             self.db.executescript(SCHEMA)
+            cols = {r[1] for r in self.db.execute("PRAGMA table_info(messages)").fetchall()}
+            if "reply_to_msg_id" not in cols:
+                self.db.execute("ALTER TABLE messages ADD COLUMN reply_to_msg_id INTEGER")
             self.db.commit()
         self.db.row_factory = sqlite3.Row
 
@@ -296,17 +300,19 @@ class Store:
     def save_message(self, chat_id: int, msg_id: int, user_id: int | None,
                      user: str, username: str | None, text: str,
                      *, kind: str = "text", ts: str | None = None,
-                     index_memory: bool = True) -> None:
+                     index_memory: bool = True,
+                     reply_to_msg_id: int | None = None) -> None:
         if self.readonly or not (text or "").strip():
             return
         stamp = ts or _utc_now()
         has_link = 1 if ("http://" in text or "https://" in text) else 0
         with self._lock:
             self.db.execute(
-                """INSERT INTO messages(chat_id, msg_id, ts, user_id, user, username, kind, text, has_link)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(chat_id, msg_id) DO UPDATE SET text=excluded.text, kind=excluded.kind""",
-                (chat_id, msg_id, stamp, user_id, user, username, kind, text, has_link),
+                """INSERT INTO messages(chat_id, msg_id, ts, user_id, user, username, kind, text, has_link, reply_to_msg_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(chat_id, msg_id) DO UPDATE SET text=excluded.text, kind=excluded.kind,
+                   reply_to_msg_id=COALESCE(excluded.reply_to_msg_id, messages.reply_to_msg_id)""",
+                (chat_id, msg_id, stamp, user_id, user, username, kind, text, has_link, reply_to_msg_id),
             )
             if index_memory and chat_id < 0:
                 ref = f"msg:{chat_id}:{msg_id}"

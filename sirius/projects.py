@@ -53,6 +53,22 @@ def _profile_key(code: str) -> str:
     return f"project:profile:{code.strip().casefold()}"
 
 
+def _roles_key(code: str) -> str:
+    return f"project:roles:{code.strip().casefold()}"
+
+
+def get_project_roles(store, code: str | None) -> str:
+    if not code:
+        return ""
+    return (store.kv_get(_roles_key(code)) or "").strip()
+
+
+def set_project_roles(store, code: str, text: str | None) -> str:
+    clean = " ".join((text or "").split()).strip()[:1000]
+    store.kv_set(_roles_key(code), clean)
+    return clean
+
+
 def _normalize_curators(curators) -> list[str]:
     if not curators:
         return []

@@ -1017,7 +1017,8 @@ async def on_voice_message(message: Message):
 
     author = _user_display(u)
     rt.store.touch_person(u.id, u.username, author, private_ok=(message.chat.type == "private"))
-    rt.store.save_message(message.chat.id, message.message_id, u.id, author, u.username, transcript, kind="voice")
+    reply_mid = message.reply_to_message.message_id if getattr(message, "reply_to_message", None) else None
+    rt.store.save_message(message.chat.id, message.message_id, u.id, author, u.username, transcript, kind="voice", reply_to_msg_id=reply_mid)
     rt.store.log_event("voice", str(message.chat.id), True, detail=f"conf={conf:.2f}")
 
     if message.chat.type != "private":
@@ -1026,15 +1027,10 @@ async def on_voice_message(message: Message):
         called, cleaned = _mentioned_bot(transcript, bot_me.username or "", rt.cfg.profile.bot_name)
         is_reply_to_bot = bool(message.reply_to_message and message.reply_to_message.from_user and message.reply_to_message.from_user.id == bot_me.id)
         if called or is_reply_to_bot:
-            from sirius import project_live, reminders
+            from sirius import reminders
             if await reminders.try_handle(
                 rt.store, rt.out, rt.llm, message, cleaned,
                 owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
-            ):
-                return
-            if await project_live.handle_command_or_feedback(
-                rt.store, rt.out, rt.llm, rt.cfg, message, cleaned,
-                bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(u),
             ):
                 return
             await process_team_turn(message, cleaned, author)
@@ -1096,7 +1092,8 @@ async def on_text_message(message: Message):
         rt.store.register_chat(message.chat.id, message.chat.title or str(message.chat.id), status="active")
 
     rt.store.touch_person(u.id, u.username, author)
-    rt.store.save_message(message.chat.id, message.message_id, u.id, author, u.username, text, index_memory=True)
+    reply_mid = message.reply_to_message.message_id if getattr(message, "reply_to_message", None) else None
+    rt.store.save_message(message.chat.id, message.message_id, u.id, author, u.username, text, index_memory=True, reply_to_msg_id=reply_mid)
 
     # Автовызов Fireflies, если в чат скинули ссылку на живой созвон и позвали бота
     m_link = _MEETING_LINK_RE.search(text)
@@ -1135,15 +1132,10 @@ async def on_text_message(message: Message):
                 return
 
     if called or is_reply_to_bot:
-        from sirius import project_live, reminders
+        from sirius import reminders
         if await reminders.try_handle(
             rt.store, rt.out, rt.llm, message, cleaned,
             owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
-        ):
-            return
-        if await project_live.handle_command_or_feedback(
-            rt.store, rt.out, rt.llm, rt.cfg, message, cleaned,
-            bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(u),
         ):
             return
         await process_team_turn(message, cleaned, author)

@@ -1,6 +1,12 @@
 {
-  "last_synced_tag": "v0.54.2",
+  "last_synced_tag": "v0.56.1",
   "history": [
+    {
+      "tag": "v0.56.1",
+      "at": "2026-12-04T15:32:24.700511+00:00",
+      "private_commit": "09b9a0d",
+      "summary": "Системное лечение мозга разбора: project_sync think=True, лимиты 4000/35K, user_id, граница контекста, title, снятие waiting_for и гибкие роли"
+    },
     {
       "tag": "v0.54.2",
       "at": "2026-12-04T12:39:31.100288+00:00",
@@ -32,6 +38,6 @@
       "summary": "Роутер лички + справка о 0 сообщений, Zero-Leak Gate, update_cli.py и единое тегирование v0.50.0"
     }
   ],
-  "last_synced_at": "2026-12-04T12:39:31.100288+00:00",
-  "last_private_commit": "624e69c"
+  "last_synced_at": "2026-12-04T15:32:24.700511+00:00",
+  "last_private_commit": "09b9a0d"
 }
