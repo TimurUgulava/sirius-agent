@@ -227,6 +227,7 @@ def run_tests() -> int:
             def __init__(self):
                 self.modes = m_p
                 self.sent = []
+                self.markups = []
                 self._mid = 400
             def to(self, feat):
                 parent = self
@@ -234,14 +235,19 @@ def run_tests() -> int:
                     async def deliver_markdown(self, cid, md, **kw):
                         parent._mid += 1
                         parent.sent.append(("md", cid, md))
+                        parent.markups.append(None)
                         return _S(message_id=parent._mid)
+                    async def send_md(self, cid, md, **kw):
+                        return await self.deliver_markdown(cid, md, **kw)
                     async def send(self, cid, txt, **kw):
                         parent._mid += 1
                         parent.sent.append(("send", cid, txt))
+                        parent.markups.append(kw.get("reply_markup"))
                         return _S(message_id=parent._mid)
                     async def reply(self, msg, txt, **kw):
                         parent._mid += 1
                         parent.sent.append(("reply", msg.chat.id, txt))
+                        parent.markups.append(kw.get("reply_markup"))
                         return _S(message_id=parent._mid)
                 return _Sc()
 
@@ -275,9 +281,19 @@ def run_tests() -> int:
             st_p, f_out, fb_llm, cfg, rep_msg, "Тексты перенесли на 09.12",
             bot_id=9999, tz=tz, is_owner=False,
         ))
-        check(ok_fb and pi_mod.ProjectItems(st_p).get("alphaclient", p_items[0]["id"])["due"] == "2026-12-09"
-              and "срок → до 09.12" in f_out.sent[-1][2],
-              "публичный Сириус: ответ на утренний разбор обновляет дело и объясняет, что изменилось")
+        apply_btn = f_out.markups[-1].inline_keyboard[0][0].callback_data
+        check(ok_fb and pi_mod.ProjectItems(st_p).get("alphaclient", p_items[0]["id"])["due"] == "2026-12-07"
+              and apply_btn.startswith("plp:apply:") and "срок → до 09.12" in f_out.sent[-1][2],
+              "публичный Сириус: ответ на утренний разбор предлагает правку через кнопку «Применить»")
+        edited = []
+        async def _fake_edit(t): edited.append(t)
+        async def _fake_ans(t="", **kw): pass
+        cb_p = _S(data=apply_btn, from_user=rep_msg.from_user,
+                  message=_S(chat=_S(id=proj_cid), edit_text=_fake_edit), answer=_fake_ans)
+        asyncio.run(project_live.handle_callback(st_p, f_out, cb_p, tz, is_owner=False))
+        check(pi_mod.ProjectItems(st_p).get("alphaclient", p_items[0]["id"])["due"] == "2026-12-09"
+              and any("Применил:" in t for t in edited),
+              "публичный Сириус: после «Применить» дело обновляется и подтверждается")
 
         # Эскалация куратору в 11:00 + дубль владельцу (будущий срок не эскалируется раньше времени)
         with st_p._lock, st_p.db:

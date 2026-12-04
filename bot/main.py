@@ -963,6 +963,15 @@ async def on_reminder_button(cb: CallbackQuery):
     await reminders.handle_callback(rt.store, rt.out, cb, owner_id=rt.cfg.owner_chat_id, tz=rt.tz)
 
 
+@router.callback_query(F.data.startswith("plp:"))
+async def on_project_live_proposal(cb: CallbackQuery):
+    assert rt is not None
+    from sirius import project_live
+    await project_live.handle_callback(
+        rt.store, rt.out, cb, rt.tz, is_owner=rt.access.is_owner(cb.from_user),
+    )
+
+
 @router.callback_query(F.data.startswith("zo:force:"))
 async def on_zoom_force(cb: CallbackQuery):
     assert rt is not None
