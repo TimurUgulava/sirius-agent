@@ -25,6 +25,7 @@ CONFIG_FILE = "WIKI-GRAPH.md"
 PROTECTED_PAGES = ("процессы/правила-команды.md",)
 CLOSED_FOLDER = "закрыто"
 ARCHIVE_FOLDER = "архив"
+PROJECT_BLOCKS_FOLDER = "проекты"
 MAX_CHRONICLE_LINES = 35
 
 DEFAULT_GRAPH_CONFIG = """# Граф вики
@@ -188,6 +189,35 @@ class WikiManager:
         parts = [p for p in rel_path.strip("/").split("/") if p]
         return bool(parts and parts[0].lower() == CLOSED_FOLDER)
 
+    def is_project_block(self, rel_path: str) -> bool:
+        """Закрытая мини-вики проекта: `проекты/<код>/<страница>.md` (3+ сегмента)."""
+        parts = [p for p in (rel_path or "").replace("\\", "/").strip("/").split("/") if p]
+        return len(parts) >= 3 and parts[0].lower() == PROJECT_BLOCKS_FOLDER
+
+    def project_block_pages(self, code: str) -> list[tuple[str, str, str]]:
+        """Все содержательные страницы закрытого блока `проекты/<code_slug>/` (без index.md и log.md)."""
+        slug = re.sub(r"[^a-z0-9_-]+", "-", (code or "").strip().lower()).strip("-")
+        if not slug:
+            return []
+        folder = self.root / PROJECT_BLOCKS_FOLDER / slug
+        if not folder.is_dir():
+            return []
+        out: list[tuple[str, str, str]] = []
+        for p in sorted(folder.rglob("*.md")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            if p.name.lower() in ("index.md", "log.md"):
+                continue
+            rel = p.relative_to(self.root).as_posix()
+            try:
+                body = p.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            m_up = re.search(r"(?m)^updated:\s*(\S+)", body)
+            upd = m_up.group(1) if m_up else ""
+            out.append((rel, body, upd))
+        return out
+
     def normalize_rel(self, rel_path: str, *, allow_closed: bool = False) -> str | None:
         clean = (rel_path or "").strip().replace("\\", "/").strip("/")
         if clean.endswith(".md"):
@@ -201,7 +231,8 @@ class WikiManager:
             return None
         return f"{folder}/{slugify(parts[1])}.md"
 
-    def all_pages(self, *, include_closed: bool = False) -> list[tuple[str, str]]:
+    def all_pages(self, *, include_closed: bool = False,
+                  include_project_blocks: bool = False) -> list[tuple[str, str]]:
         if not self.root.exists():
             return []
         out: list[tuple[str, str]] = []
@@ -210,6 +241,8 @@ class WikiManager:
             if "/" not in rel:
                 continue  # пропускаем корневые index.md, WIKI-GRAPH.md, WIKI-RULES.md
             if not include_closed and self.is_closed(rel):
+                continue
+            if not include_project_blocks and self.is_project_block(rel):
                 continue
             try:
                 out.append((rel, p.read_text(encoding="utf-8")))

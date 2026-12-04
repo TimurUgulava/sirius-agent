@@ -482,6 +482,112 @@ def run_tests() -> int:
 
         _aio.run(_test_reminders())
 
+        # 15. Универсальные закрытые мини-вики активных проектов (v0.57.0)
+        from datetime import timedelta as _td, timezone as _tz_utc
+        from sirius import project_items as _pi, project_wiki as _pw, projects as _proj
+
+        async def _test_project_wiki():
+            st_w = store_mod.Store(Path(tmp) / "pwiki.sqlite3")
+            w_root = Path(tmp) / "pw-vault"
+            wm_w = wiki_mod.WikiManager(w_root, store=st_w)
+            wm_w.ensure_initialized("ТестКоманда")
+            tz_w = _ZI("Europe/Moscow")
+
+            st_w.register_chat(-2001, "Проект Альфа", "active")
+            prof_a = _proj.register_project(
+                st_w, -2001, "Проект Альфа", code="alpha", mode=_proj.ACTIVE,
+                curators=["Анна"], board_card_code="ID-101", board_card_title="Альфа",
+            )
+            _proj.set_project_roles(st_w, "alpha", "Анна — куратор; Борис — проджект. Пароль: Secret123")
+            st_w.register_chat(-2002, "Проект Бета", "active")
+            _proj.register_project(st_w, -2002, "Проект Бета", code="beta", mode=_proj.ACTIVE, curators=["Олег"])
+
+            pi_w = _pi.ProjectItems(st_w)
+            pi_w.create("alpha", title="Запустить релиз лендинга", owner="Борис", due="2026-12-10",
+                        waiting_for="клиент", details="04.12: ждём макет; тел +7 999 111-22-33")
+            now_w = datetime(2026, 12, 4, 19, 15, tzinfo=tz_w)
+            st_w.save_message(
+                -2001, 10, 301, "Борис", "boris_pm",
+                "Согласовали бюджет 200К и медиаплан https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123/edit",
+                kind="text", ts=(now_w - _td(hours=2)).astimezone(_tz_utc.utc).isoformat(),
+            )
+
+            fake_pw_json = json.dumps({
+                "summary": [
+                    "Бюджет проекта 200К, релиз лендинга 10 декабря.",
+                    "Ссылка на чужой блок [[проекты/beta/index]] и секрет [[закрыто/личное]].",
+                ],
+                "materials": [{
+                    "title": "Медиаплан Альфа",
+                    "url": "https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123/edit",
+                    "note": "Актуальная таблица",
+                }],
+                "questions": ["Ждём макет от клиента (+7 999 888-77-66)."],
+                "new_chronicle": [{
+                    "date": "2026-12-04",
+                    "title": "Согласован бюджет",
+                    "detail": "Борис подтвердил бюджет 200К.",
+                    "who": "Борис",
+                }],
+            }, ensure_ascii=False)
+
+            class _FakePWLLM:
+                available = True
+                async def run(self, prompt, **_kw):
+                    return fake_pw_json
+
+            res_w = await _pw.tick_all(st_w, wm_w, tz_w, llm=_FakePWLLM(), now=now_w, commit=True)
+            check(res_w["status"] == "updated", "project_wiki(public): tick_all собрал закрытые блоки проектов")
+            a_dir = w_root / "проекты" / "alpha"
+            for fname in _pw.MANAGED_PAGES:
+                check((a_dir / fname).is_file(), f"project_wiki(public): создана страница проекты/alpha/{fname}")
+
+            dec_txt = (a_dir / _pw.DECISIONS).read_text(encoding="utf-8")
+            card_txt = (a_dir / _pw.CARD).read_text(encoding="utf-8")
+            check("Secret123" not in card_txt and "888-77-66" not in dec_txt,
+                  "project_wiki(public): пароли и телефоны вырезаны")
+            check("проекты/beta" not in dec_txt and "закрыто/личное" not in dec_txt,
+                  "project_wiki(public): стена вырезала ссылки за пределы блока")
+            check("https://docs.google.com/spreadsheets/d/1AbCdEfGhIjKlMnOpQrStUvWxYz0123/edit" in dec_txt,
+                  "project_wiki(public): безопасная ссылка Google Sheets сохранена")
+
+            # Изоляция от общего индекса и сохранение ручных правок
+            wm_w.rebuild_index()
+            root_idx = (w_root / "index.md").read_text(encoding="utf-8")
+            check("проекты/alpha" not in root_idx and "проекты/beta" not in root_idx,
+                  "project_wiki(public): закрытые блоки не попадают в общий index.md")
+            (a_dir / _pw.DECISIONS).write_text(dec_txt + "\nРучная заметка владельца по Альфа.\n", encoding="utf-8")
+            await _pw.compile_project(st_w, wm_w, prof_a, llm=None, tz=tz_w, now=now_w, commit=False)
+            check("Ручная заметка владельца по Альфа." in (a_dir / _pw.DECISIONS).read_text(encoding="utf-8"),
+                  "project_wiki(public): ручные правки в Obsidian сохраняются")
+
+            # Чтение в Brain с проверкой стены и антидублирования
+            from sirius.config import Config as _Cfg
+            cfg_w = _Cfg(tg_bot_token="test", owner_chat_id=9001, team_chat_id=-1000, wiki_dir=w_root)
+            brain_w = answer_mod.Brain(cfg_w, st_w, _FakePWLLM(), wm_w, None, None)
+            in_chat = brain_w._matching_project_wiki(
+                chat_id=-2001, is_private=False, is_owner=False, user=_NS(id=301, username="boris_pm"),
+                question="Какой бюджет по Альфа?", project_prof=prof_a,
+            )
+            check(any("решения-и-история.md" in r for r, _, _ in in_chat)
+                  and all("открытые-дела.md" not in r for r, _, _ in in_chat),
+                  "project_wiki(public): в чате проекта читаются решения без дубля живых дел")
+            stranger_dm = brain_w._matching_project_wiki(
+                chat_id=777, is_private=True, is_owner=False, user=_NS(id=777, username="guest"),
+                question="Что по Альфа?", project_prof=None,
+            )
+            check(stranger_dm == [], "project_wiki(public): посторонний в личке не видит чужой блок")
+            owner_dm = brain_w._matching_project_wiki(
+                chat_id=9001, is_private=True, is_owner=True, user=_NS(id=9001, username="owner"),
+                question="Что по Альфа?", project_prof=None,
+            )
+            check(any("решения-и-история.md" in r for r, _, _ in owner_dm)
+                  and any("открытые-дела.md" in r for r, _, _ in owner_dm),
+                  "project_wiki(public): владелец в личке видит полную мини-вики проекта")
+            st_w.close()
+
+        _aio.run(_test_project_wiki())
+
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1
 

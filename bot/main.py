@@ -795,8 +795,14 @@ async def on_project_mode_button(cb: CallbackQuery):
             "а в 11:00 напомнит кураторам о застывших делах в личку. "
             "Также работают команды «что в разборе», «запиши: …», «закрой …»."
         )
-        if rt.llm.available:
-            asyncio.create_task(project_live.sync_project_items(rt.store, rt.llm, prof, rt.tz))
+        from sirius import project_wiki as pw_mod
+
+        async def _bootstrap_project():
+            if rt.llm.available:
+                await project_live.sync_project_items(rt.store, rt.llm, prof, rt.tz)
+            await pw_mod.compile_project(rt.store, rt.wiki, prof, llm=rt.llm, tz=rt.tz)
+
+        asyncio.create_task(_bootstrap_project())
     else:
         msg = (
             f"<b>Проект «{title}» (<code>{code}</code>) — тихий сбор памяти</b>\n\n"
@@ -1494,6 +1500,18 @@ async def run_project_digest_job(slot: str) -> None:
         log.exception("Ошибка расписания активных проектов (%s)", slot)
 
 
+async def run_project_wiki_job() -> None:
+    if rt is None:
+        return
+    from sirius import project_wiki
+    try:
+        res = await project_wiki.tick_all(rt.store, rt.wiki, rt.tz, llm=rt.llm)
+        if res.get("changed"):
+            log.info("Обновлены закрытые мини-вики проектов: %d файлов", len(res["changed"]))
+    except Exception:
+        log.exception("Ошибка вечерней сборки закрытых мини-вики проектов")
+
+
 async def run_reminders_job() -> None:
     assert rt is not None
     from sirius import reminders
@@ -1516,6 +1534,8 @@ def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     sched.add_job(run_project_digest_job, CronTrigger(day_of_week="mon-fri", hour=11, minute=0, timezone=runtime.tz), args=["escalate"], id="project_digest_escalate")
     sched.add_job(send_evening_summary, CronTrigger(day_of_week="mon-fri", hour=eh, minute=em, timezone=runtime.tz), id="evening_post")
     sched.add_job(run_wiki_ingest, CronTrigger(hour=wh, minute=wm, timezone=runtime.tz), id="wiki_ingest")
+    sched.add_job(run_project_wiki_job, CronTrigger(hour=19, minute=15, timezone=runtime.tz),
+                  id="project_wiki_daily", max_instances=1, coalesce=True)
     sched.add_job(refresh_board_cache_job, IntervalTrigger(minutes=10), id="board_live")
     sched.add_job(poll_fireflies_job, IntervalTrigger(minutes=5), id="fireflies_poll")
     sched.add_job(run_reminders_job, CronTrigger(minute="*", timezone=runtime.tz),

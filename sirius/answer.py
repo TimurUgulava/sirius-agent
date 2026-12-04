@@ -220,18 +220,28 @@ class Brain:
                 hits = self.store.search_memory(question, plan.terms, sees_closed=sees_closed, limit=16)
                 graph_nodes = self.store.find_graph_nodes(question, sees_closed=sees_closed)
                 wiki_chunks: list[str] = []
-                # Страница правил команды всегда доступна при вопросах о процессах
-                rules_body = self.wiki.read_page("процессы/правила-команды.md")
-                if rules_body and any(w in question.lower() for w in ("принято", "правил", "регламент", "манифест", "процесс")):
-                    wiki_chunks.append(f"[процессы/правила-команды.md]\n{rules_body[:2500]}")
-                    used_sources.append({"kind": "wiki", "ref": "процессы/правила-команды.md", "ts": ""})
+                if not project_prof:
+                    # Страница правил команды всегда доступна при вопросах о процессах (вне клиентских проектов)
+                    rules_body = self.wiki.read_page("процессы/правила-команды.md")
+                    if rules_body and any(w in question.lower() for w in ("принято", "правил", "регламент", "манифест", "процесс")):
+                        wiki_chunks.append(f"[процессы/правила-команды.md]\n{rules_body[:2500]}")
+                        used_sources.append({"kind": "wiki", "ref": "процессы/правила-команды.md", "ts": ""})
 
-                for node in graph_nodes[:3]:
-                    page_body = self.wiki.read_page(node["rel_path"])
-                    if page_body:
-                        neigh = ", ".join(n["dst_slug"] for n in node.get("neighbors", [])[:6])
-                        wiki_chunks.append(f"[{node['rel_path']} · связи: {neigh or 'нет'}]\n{page_body[:3500]}")
-                        used_sources.append({"kind": "wiki", "ref": node["rel_path"], "ts": node.get("updated", "")})
+                    for node in graph_nodes[:3]:
+                        page_body = self.wiki.read_page(node["rel_path"])
+                        if page_body:
+                            neigh = ", ".join(n["dst_slug"] for n in node.get("neighbors", [])[:6])
+                            wiki_chunks.append(f"[{node['rel_path']} · связи: {neigh or 'нет'}]\n{page_body[:3500]}")
+                            used_sources.append({"kind": "wiki", "ref": node["rel_path"], "ts": node.get("updated", "")})
+
+                proj_wiki_items = self._matching_project_wiki(
+                    chat_id=chat_id, is_private=is_private, is_owner=is_owner,
+                    user=getattr(message, "from_user", None),
+                    question=question, project_prof=project_prof,
+                )
+                for rel_p, body_p, upd_p in proj_wiki_items:
+                    wiki_chunks.insert(0, f"[{rel_p}]\n{body_p}")
+                    used_sources.append({"kind": "wiki", "ref": rel_p, "ts": upd_p})
 
                 frag_txt = self._format_hits(hits, used_sources, wiki_out=wiki_chunks)
                 if project_prof:
@@ -316,6 +326,50 @@ class Brain:
                 await out.to("qa").edit(placeholder, err_text)
             else:
                 await out.to("qa").reply(message, err_text)
+
+    def _matching_project_wiki(self, *, chat_id: int, is_private: bool, is_owner: bool,
+                               user, question: str, project_prof: dict | None) -> list[tuple[str, str, str]]:
+        """Прочитать страницы закрытой мини-вики `проекты/<код>/` строго по правам доступа."""
+        from . import project_wiki as pw_mod, projects as projects_mod
+
+        if project_prof and project_prof.get("code"):
+            return pw_mod.read_project_wiki_for_qa(
+                self.wiki, code=project_prof["code"], question=question, has_live_context=True,
+            )
+
+        if is_private:
+            prof = projects_mod.match_project_in_text(self.store, question, active_only=False)
+            if not prof or not prof.get("code"):
+                return []
+            code = prof["code"].strip().casefold()
+            allowed = is_owner
+            if not allowed and user is not None and hasattr(self.store, "active_grants"):
+                uid = getattr(user, "id", None)
+                uname = (getattr(user, "username", None) or "").lstrip("@").lower()
+                for g in self.store.active_grants():
+                    g_scope = (g.get("scope") or "").strip().lower()
+                    if g_scope not in ("all", f"project:{code}"):
+                        continue
+                    if (uid is not None and g.get("user_id") == uid) or (
+                        uname and (g.get("username") or "").lstrip("@").lower() == uname
+                    ):
+                        allowed = True
+                        break
+            if not allowed:
+                return []
+            return pw_mod.read_project_wiki_for_qa(
+                self.wiki, code=code, question=question, has_live_context=False,
+            )
+
+        if self.cfg.team_chat_id and chat_id == self.cfg.team_chat_id:
+            prof = projects_mod.match_project_in_text(self.store, question, active_only=True)
+            if not prof or not prof.get("code"):
+                return []
+            return pw_mod.read_project_wiki_for_qa(
+                self.wiki, code=prof["code"], question=question, has_live_context=False,
+            )
+
+        return []
 
     async def _load_board_snapshot(self):
         import asyncio
