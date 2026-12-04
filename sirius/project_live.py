@@ -103,7 +103,7 @@ _SYNC_PROMPT = """Ты ассистент проектного менеджме�
 ПРАВИЛА:
 1. Создавай дело (`create`) только для явных незакрытых задач, договорённостей, дедлайнов или ожиданий клиента/подрядчика.
 2. НЕ создавай дело для уже завершённых/согласованных этапов (например: «сходится», «проверила, всё верно» — если такое дело уже открыто, ОБЯЗАТЕЛЬНО закрой его через `close`, а не просто добавляй заметку).
-3. НЕ создавай дела из болтовни, приветствий, благодарностей, просьб к боту поставить/отменить напоминание (для этого есть отдельный планировщик напоминаний) и обсуждения работы бота.
+3. НЕ создавай дела из болтовни, приветствий, благодарностей, просьб к боту поставить/отменить напоминание (для этого есть отдельный планировщик напоминаний) и обсуждения настроек бота. НО если участник обращается к боту и сообщает статус, сдвиг, ожидание или уточнение по делу — ОБЯЗАТЕЛЬНО обнови соответствующее дело через `update` (или `close`/`create`).
 4. НЕ дублируй открытые дела — используй `update`.
 5. Для `owner` используй имя того участника чата, кто реально делает задачу или взял её на себя (из списка команды или из подписи автора сообщения). НЕ перевешивай задачи другого участника на куратора проекта.
 6. Если изменений нет — верни {{"create": [], "update": [], "close": []}}."""
@@ -324,7 +324,8 @@ def _item_question(item: dict, today: date, tz) -> str:
 async def sync_project_items(store, llm, prof: dict, tz, *,
                              now: datetime | None = None,
                              force: bool = False,
-                             dry_run: bool = False) -> dict:
+                             dry_run: bool = False,
+                             recent_limit: int = 0) -> dict:
     """Инкрементально синхронизировать дела проекта по новым сообщениям чата."""
     code = (prof.get("code") or "").strip().casefold()
     chat_id = prof.get("chat_id")
@@ -342,7 +343,15 @@ async def sync_project_items(store, llm, prof: dict, tz, *,
         last_raw = store.kv_get(key)
         last_rowid = int(last_raw) if (last_raw and str(last_raw).isdigit()) else 0
         with store._lock:
-            if last_rowid > 0:
+            if recent_limit > 0:
+                since = (local_now - timedelta(days=3)).astimezone(timezone.utc).isoformat()
+                rows = store.db.execute(
+                    "SELECT rowid, msg_id, ts, user, text, kind FROM messages "
+                    "WHERE chat_id=? AND ts>=? ORDER BY rowid DESC LIMIT ?",
+                    (chat_id, since, recent_limit),
+                ).fetchall()
+                rows = list(reversed(rows))
+            elif last_rowid > 0:
                 rows = store.db.execute(
                     "SELECT rowid, msg_id, ts, user, text, kind FROM messages "
                     "WHERE chat_id=? AND rowid>? ORDER BY rowid ASC LIMIT ?",
@@ -1117,7 +1126,7 @@ async def handle_refresh(store, out, llm, message, prof: dict, tz, *, is_owner: 
     now = datetime.now(tz)
     dry = None
     if llm is not None and getattr(llm, "available", False):
-        dry = await sync_project_items(store, llm, prof, tz, now=now, dry_run=True)
+        dry = await sync_project_items(store, llm, prof, tz, now=now, dry_run=True, recent_limit=25)
     if dry and dry.get("dry_run"):
         author = store.person_name(message.from_user.id) or (message.from_user.first_name or "?")
         can_ed = _can_edit(store, message.from_user.id, is_owner, prof)
