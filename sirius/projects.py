@@ -136,3 +136,117 @@ def register_project(store, chat_id: int, title: str, *,
     }
     store.kv_set(_profile_key(chosen), json.dumps(profile, ensure_ascii=False))
     return profile
+
+
+def is_tracker_active(store, code: str | None) -> bool:
+    if not code:
+        return False
+    prof = project_profile(store, code)
+    return bool(prof and prof.get("mode") == ACTIVE)
+
+
+def set_project_mode(store, chat_id: int, mode: str) -> dict | None:
+    if mode not in MODES:
+        return None
+    prof = profile_by_chat(store, chat_id)
+    chat = store.get_chat(chat_id) or {}
+    if not prof:
+        return register_project(store, chat_id, chat.get("title") or str(chat_id), mode=mode)
+    prof["mode"] = mode
+    prof["title"] = chat.get("title") or prof.get("title") or str(chat_id)
+    prof["updated_ts"] = datetime.now(timezone.utc).isoformat()
+    store.kv_set(_profile_key(prof["code"]), json.dumps(prof, ensure_ascii=False))
+    return prof
+
+
+def toggle_project_curator(store, chat_id: int, name: str) -> dict | None:
+    prof = profile_by_chat(store, chat_id)
+    chat = store.get_chat(chat_id) or {}
+    if not prof:
+        prof = register_project(store, chat_id, chat.get("title") or str(chat_id))
+    cur = _normalize_curators(prof.get("curators"))
+    low = name.strip().casefold()
+    if any(c.casefold() == low for c in cur):
+        cur = [c for c in cur if c.casefold() != low]
+    else:
+        cur.append(name.strip())
+    prof["curators"] = cur
+    prof["updated_ts"] = datetime.now(timezone.utc).isoformat()
+    store.kv_set(_profile_key(prof["code"]), json.dumps(prof, ensure_ascii=False))
+    return prof
+
+
+def display_title(profile: dict) -> str:
+    raw = (profile.get("board_card_title") or profile.get("title") or profile.get("code") or "Проект").strip()
+    parts = [p for p in re.split(r"[_|]+", raw) if p.strip()]
+    cleaned = [p.strip() for p in parts if p.strip().casefold() not in _NOISE_PARTS]
+    return (" ".join(cleaned) if cleaned else raw) or (profile.get("code") or "Проект")
+
+
+def project_aliases(profile: dict | None) -> list[str]:
+    if not profile:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def add(val: str) -> None:
+        v = " ".join((val or "").strip().split())
+        if len(v) >= 2 and v.casefold() not in seen:
+            seen.add(v.casefold())
+            out.append(v)
+
+    add(profile.get("code") or "")
+    add(display_title(profile))
+    add(profile.get("board_card_title") or "")
+    add(profile.get("title") or "")
+    for base in list(out):
+        spaced = re.sub(r"([a-zа-яё])(\d)", r"\1 \2", base, flags=re.I)
+        if spaced != base:
+            add(spaced)
+    return out
+
+
+def match_project_in_text(store, text: str, *, active_only: bool = True) -> dict | None:
+    low = (text or "").casefold().replace("ё", "е")
+    if not low.strip():
+        return None
+    hits: list[tuple[int, dict]] = []
+    for prof in list_projects(store):
+        if active_only and prof.get("mode") != ACTIVE:
+            continue
+        best_len = 0
+        for alias in project_aliases(prof):
+            al = alias.casefold().replace("ё", "е")
+            if re.search(rf"(?<![a-zа-я0-9]){re.escape(al)}(?![a-zа-я0-9])", low):
+                best_len = max(best_len, len(al))
+        if best_len:
+            hits.append((best_len, prof))
+    if not hits:
+        return None
+    hits.sort(key=lambda pair: pair[0], reverse=True)
+    if len(hits) > 1 and hits[0][0] == hits[1][0] and hits[0][1]["code"] != hits[1][1]["code"]:
+        return None
+    return hits[0][1]
+
+
+def mode_buttons(chat_id: int) -> list[list[tuple[str, str]]]:
+    return [
+        [("🔇 Только тихий сбор памяти", f"proj:{chat_id}:{QUIET}")],
+        [("📋 Активный разбор дел", f"proj:{chat_id}:{ACTIVE}")],
+    ]
+
+
+def curator_buttons(chat_id: int, people_names: list[str], selected: list[str]) -> list[list[tuple[str, str]]]:
+    sel_low = {s.casefold() for s in selected}
+    rows: list[list[tuple[str, str]]] = []
+    buf: list[tuple[str, str]] = []
+    for name in people_names[:12]:
+        mark = "✓ " if name.casefold() in sel_low else ""
+        buf.append((f"{mark}{name}", f"pcur:{chat_id}:{name[:24]}"))
+        if len(buf) == 2:
+            rows.append(buf)
+            buf = []
+    if buf:
+        rows.append(buf)
+    rows.append([("✅ Готово (дальше к режиму)", f"pcur:{chat_id}:done")])
+    return rows

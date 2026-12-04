@@ -687,10 +687,114 @@ async def on_new_chat_button(cb: CallbackQuery):
         rt.store.register_chat(cid, title, status="active")
         rt.reload_config()
         await rt.out.to("guard").edit(cb.message, f"✅ Чат <b>{html.escape(title)}</b> подключён как дополнительный чат команды.")
+    elif decision == "project":
+        from sirius import projects as projects_mod
+        rt.store.register_chat(cid, title, status="active")
+        prof = projects_mod.register_project(rt.store, cid, title, mode=projects_mod.QUIET)
+        people_names = [p["name"] for p in rt.store.list_people() if p.get("name")]
+        if people_names:
+            rows = projects_mod.curator_buttons(cid, people_names, prof.get("curators") or [])
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows
+            ])
+            await rt.out.to("guard").edit(
+                cb.message,
+                f"📌 Чат <b>{html.escape(title)}</b> подключён как проектный (<code>{html.escape(prof['code'])}</code>).\n\n"
+                "Выбери главных (кураторов) проекта — им будут приходить напоминания в личку:",
+                reply_markup=kb,
+            )
+        else:
+            rows = projects_mod.mode_buttons(cid)
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows
+            ])
+            await rt.out.to("guard").edit(
+                cb.message,
+                f"📌 Чат <b>{html.escape(title)}</b> подключён как проектный (<code>{html.escape(prof['code'])}</code>).\n\n"
+                "Выбери режим работы:",
+                reply_markup=kb,
+            )
     else:
         rt.store.register_chat(cid, title, status="ignored")
         await rt.out.to("guard").edit(cb.message, f"Чат <b>{html.escape(title)}</b> оставлен в режиме тишины.")
     await rt.out.toast(cb)
+
+
+@router.callback_query(F.data.startswith("pcur:"))
+async def on_project_curator_button(cb: CallbackQuery):
+    assert rt is not None
+    if not rt.access.is_owner(cb.from_user):
+        return
+    parts = (cb.data or "").split(":", 2)
+    if len(parts) != 3 or not parts[1].lstrip("-").isdigit():
+        await rt.out.toast(cb, "Некорректная кнопка.")
+        return
+    cid, choice = int(parts[1]), parts[2]
+    from sirius import projects as projects_mod
+    if choice == "done":
+        prof = projects_mod.profile_by_chat(rt.store, cid) or {}
+        cur_txt = ", ".join(prof.get("curators") or ()) or "не назначены"
+        rows = projects_mod.mode_buttons(cid)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows
+        ])
+        await rt.out.to("guard").edit(
+            cb.message,
+            f"📌 <b>{html.escape(prof.get('title') or str(cid))}</b>\n"
+            f"Кураторы: {html.escape(cur_txt)}\n\nВыбери режим работы:",
+            reply_markup=kb,
+        )
+        await rt.out.toast(cb)
+        return
+    prof = projects_mod.toggle_project_curator(rt.store, cid, choice) or {}
+    people_names = [p["name"] for p in rt.store.list_people() if p.get("name")]
+    rows = projects_mod.curator_buttons(cid, people_names, prof.get("curators") or [])
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=t, callback_data=d) for t, d in row] for row in rows
+    ])
+    cur_txt = ", ".join(prof.get("curators") or ()) or "пока никто"
+    await rt.out.to("guard").edit(
+        cb.message,
+        f"📌 <b>{html.escape(prof.get('title') or str(cid))}</b>\n"
+        f"Выбраны кураторы: {html.escape(cur_txt)}",
+        reply_markup=kb,
+    )
+    await rt.out.toast(cb)
+
+
+@router.callback_query(F.data.startswith("proj:"))
+async def on_project_mode_button(cb: CallbackQuery):
+    assert rt is not None
+    if not rt.access.is_owner(cb.from_user):
+        return
+    parts = (cb.data or "").split(":", 2)
+    if len(parts) != 3 or not parts[1].lstrip("-").isdigit():
+        await rt.out.toast(cb, "Некорректная кнопка.")
+        return
+    cid, mode = int(parts[1]), parts[2]
+    from sirius import project_live, projects as projects_mod
+    prof = projects_mod.set_project_mode(rt.store, cid, mode)
+    if not prof:
+        await rt.out.toast(cb, "Проект не найден.")
+        return
+    title = html.escape(prof.get("title") or str(cid))
+    code = html.escape(prof.get("code") or "")
+    if mode == projects_mod.ACTIVE:
+        msg = (
+            f"<b>Проект «{title}» (<code>{code}</code>) — активный разбор дел</b>\n\n"
+            "Каждое рабочее утро в 09:30 бот синхронизирует переписку и пришлёт лаконичный разбор в чат, "
+            "а в 11:00 напомнит кураторам о застывших делах в личку. "
+            "Также работают команды «что в разборе», «запиши: …», «закрой …»."
+        )
+        if rt.llm.available:
+            asyncio.create_task(project_live.sync_project_items(rt.store, rt.llm, prof, rt.tz))
+    else:
+        msg = (
+            f"<b>Проект «{title}» (<code>{code}</code>) — тихий сбор памяти</b>\n\n"
+            "Собираю переписку в контуре проекта и отвечаю на вопросы без авторазбора дел."
+        )
+    await rt.out.to("guard").edit(cb.message, msg)
+    await rt.out.toast(cb, "Готово")
 
 
 @router.callback_query(F.data.startswith("send:"))
@@ -883,7 +987,14 @@ async def on_voice_message(message: Message):
         await rt.out.to("voice").reply(message, f"🎙 <i>{html.escape(author)}:</i> {html.escape(transcript)}")
         bot_me = await rt.bot.get_me()
         called, cleaned = _mentioned_bot(transcript, bot_me.username or "", rt.cfg.profile.bot_name)
-        if called:
+        is_reply_to_bot = bool(message.reply_to_message and message.reply_to_message.from_user and message.reply_to_message.from_user.id == bot_me.id)
+        if called or is_reply_to_bot:
+            from sirius import project_live
+            if await project_live.handle_command_or_feedback(
+                rt.store, rt.out, rt.llm, rt.cfg, message, cleaned,
+                bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(u),
+            ):
+                return
             await process_team_turn(message, cleaned, author)
     else:
         await process_private_turn(message, transcript, author)
@@ -926,7 +1037,10 @@ async def on_text_message(message: Message):
             if not rt.cfg.paired_team:
                 btns.append([InlineKeyboardButton(text="✅ Сделать главным чатом команды", callback_data=f"nchat:main:{message.chat.id}")])
             btns.append([
-                InlineKeyboardButton(text="➕ Подключить как доп. чат", callback_data=f"nchat:extra:{message.chat.id}"),
+                InlineKeyboardButton(text="➕ Доп. чат команды", callback_data=f"nchat:extra:{message.chat.id}"),
+                InlineKeyboardButton(text="📌 Проектный чат", callback_data=f"nchat:project:{message.chat.id}"),
+            ])
+            btns.append([
                 InlineKeyboardButton(text="❌ Игнорировать", callback_data=f"nchat:ignore:{message.chat.id}"),
             ])
             await rt.out.to("guard").send(
@@ -979,6 +1093,12 @@ async def on_text_message(message: Message):
                 return
 
     if called or is_reply_to_bot:
+        from sirius import project_live
+        if await project_live.handle_command_or_feedback(
+            rt.store, rt.out, rt.llm, rt.cfg, message, cleaned,
+            bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(u),
+        ):
+            return
         await process_team_turn(message, cleaned, author)
 
 
@@ -1012,6 +1132,14 @@ async def process_private_turn(message: Message, text: str, author: str) -> None
         return
 
     if await handle_zoom_request(message, text):
+        return
+
+    from sirius import project_live
+    bot_me = await rt.bot.get_me()
+    if await project_live.handle_command_or_feedback(
+        rt.store, rt.out, rt.llm, rt.cfg, message, text,
+        bot_id=bot_me.id, tz=rt.tz, is_owner=is_owner,
+    ):
         return
 
     # Поручение руководителя «напиши в чат, что ...»
@@ -1064,6 +1192,14 @@ async def process_private_turn(message: Message, text: str, author: str) -> None
 async def process_team_turn(message: Message, text: str, author: str) -> None:
     assert rt is not None
     if await handle_zoom_request(message, text):
+        return
+
+    from sirius import project_live
+    bot_me = await rt.bot.get_me()
+    if await project_live.handle_command_or_feedback(
+        rt.store, rt.out, rt.llm, rt.cfg, message, text,
+        bot_id=bot_me.id, tz=rt.tz, is_owner=is_owner,
+    ):
         return
     await rt.brain.answer(
         message=message,
@@ -1301,6 +1437,19 @@ def _parse_hm(hm: str, default: tuple[int, int]) -> tuple[int, int]:
     return max(0, min(23, int(m.group(1)))), max(0, min(59, int(m.group(2))))
 
 
+async def run_project_digest_job(slot: str) -> None:
+    if rt is None:
+        return
+    from sirius import project_live
+    try:
+        await project_live.tick_all(
+            rt.store, rt.out, rt.cfg.owner_chat_id, datetime.now(rt.tz), rt.tz,
+            llm=rt.llm, slot_override=slot,
+        )
+    except Exception:
+        log.exception("Ошибка расписания активных проектов (%s)", slot)
+
+
 def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     sched = AsyncIOScheduler(timezone=runtime.tz)
     mh, mm = _parse_hm(runtime.cfg.profile.morning_time, (9, 0))
@@ -1308,6 +1457,8 @@ def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     wh, wm = _parse_hm(runtime.cfg.profile.wiki_ingest_time, (19, 5))
 
     sched.add_job(send_morning_report, CronTrigger(day_of_week="mon-fri", hour=mh, minute=mm, timezone=runtime.tz), id="morning_post")
+    sched.add_job(run_project_digest_job, CronTrigger(day_of_week="mon-fri", hour=9, minute=30, timezone=runtime.tz), args=["morning"], id="project_digest_morning")
+    sched.add_job(run_project_digest_job, CronTrigger(day_of_week="mon-fri", hour=11, minute=0, timezone=runtime.tz), args=["escalate"], id="project_digest_escalate")
     sched.add_job(send_evening_summary, CronTrigger(day_of_week="mon-fri", hour=eh, minute=em, timezone=runtime.tz), id="evening_post")
     sched.add_job(run_wiki_ingest, CronTrigger(hour=wh, minute=wm, timezone=runtime.tz), id="wiki_ingest")
     sched.add_job(refresh_board_cache_job, IntervalTrigger(minutes=10), id="board_live")

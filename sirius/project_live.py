@@ -1,0 +1,899 @@
+"""Универсальный контур активных проектных чатов для Sirius Agent (public).
+
+Возможности для каждого проекта с `mode == 'active'`:
+- `sync_project_items`: инкрементально дочитывает новые сообщения проектного чата
+  и синхронизирует `project_items` (создание / обновление / закрытие без дублей).
+- `render_morning_markdown`: лаконичный утренний разбор (группировка по ответственным
+  с `@username`, подсветка сроков и ожиданий, футер для ответов).
+- `tick_all`: 09:30 (пн–пт) утренний разбор в чат проекта (+ сохранение контекста
+  `project_live:context:{chat_id}:{mid}`), 11:00 (пн–пт) эскалация кураторам в личку
+  с копией владельцу (`owner_copy=True`).
+- `handle_command_or_feedback`: ручные команды («что в разборе», «запиши: ...»,
+  «закрой ...», «срок ...», «ведёт ...») и естественные ответы на утренний разбор
+  или эскалацию в личке с понятным подтверждением того, что именно обновилось.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections import defaultdict
+from datetime import date, datetime, timedelta, timezone
+import html
+import json
+import logging
+import re
+
+from . import llm as llm_mod, modes as modes_mod, names, project_items as pi, projects as projects_mod
+
+log = logging.getLogger("sirius.project_live")
+FEATURE = "project_tracker"
+STALE_DAYS = 14
+INITIAL_LOOKBACK_DAYS = 14
+INITIAL_MSG_LIMIT = 60
+BATCH_MSG_LIMIT = 80
+FOOTER = "Ответьте здесь словами — обновлю разбор"
+
+_WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+_MONTHS_GEN = {
+    "январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6,
+    "июл": 7, "август": 8, "сентябр": 9, "октябр": 10, "ноябр": 11, "декабр": 12,
+}
+_REMOVE_VERBS = r"(?:сними|закрой|убери|удали|отмени)"
+_OBJECT_NOISE = r"(?:(?:эту|это|у себя)\s+)*(?:задачу|дело|вопрос|пункт)\s+"
+_PURE_QUESTION_RE = re.compile(
+    r"^(?:а\s+)?(?:как|что|где|когда|кто|почему|зачем|сколько|покажи|подскажи|расскажи|напомни)\b",
+    re.I,
+)
+_ACTION_HINT_RE = re.compile(
+    r"\b(?:готов\w*|сделал\w*|закрыл\w*|закрыв\w*|согласовал\w*|отменил\w*|перенес\w*|"
+    r"сдвинул\w*|отправил\w*|жд[её]м|напомнил\w*|запросил\w*|в работе|не актуально|"
+    r"запиши|добавь|закрой|сними|убери|срок|вед[её]т|дедлайн)\b",
+    re.I,
+)
+
+_SYNC_PROMPT = """Ты ассистент проектного менеджмента. Синхронизируй реестр ОТКРЫТЫХ дел по проекту «{title}» по новым сообщениям проектного чата.
+
+Сегодня: {today} ({weekday}).
+Кураторы проекта: {curators}.
+Известные имена команды: {people}.
+
+ТЕКУЩИЕ ОТКРЫТЫЕ ДЕЛА В РЕЕСТРЕ:
+{open_items}
+
+НОВЫЕ СООБЩЕНИЯ ЧАТА:
+{messages}
+
+Верни СТРОГО JSON (без текста вне JSON):
+{{
+  "create": [
+    {{
+      "title": "короткое конкретное название дела (до 90 символов, без точки)",
+      "owner": "имя ответственного из команды или null",
+      "due": "YYYY-MM-DD или null",
+      "waiting_for": "клиент | подрядчик | null",
+      "msg_id": 123
+    }}
+  ],
+  "update": [
+    {{
+      "id": 1,
+      "owner": "новое имя или null",
+      "due": "YYYY-MM-DD или null",
+      "waiting_for": "клиент | подрядчик | null",
+      "note": "короткий факт прогресса (до 120 символов) или null",
+      "msg_id": 124
+    }}
+  ],
+  "close": [
+    {{
+      "id": 2,
+      "reason": "коротко почему закрыто",
+      "msg_id": 125
+    }}
+  ]
+}}
+
+ПРАВИЛА:
+1. Создавай дело (`create`) только для явных незакрытых задач, договорённостей, дедлайнов или ожиданий клиента/подрядчика.
+2. НЕ создавай дело для уже завершённых/согласованных этапов (если такое дело уже открыто — закрой через `close`).
+3. НЕ создавай дела из болтовни, приветствий, благодарностей и обсуждения работы бота.
+4. НЕ дублируй открытые дела — используй `update`.
+5. Если изменений нет — верни {{"create": [], "update": [], "close": []}}."""
+
+_FEEDBACK_PROMPT = """Участник проекта «{title}» ответил на сообщение с разбором открытых дел.
+
+Сегодня: {today} ({weekday}).
+Автор ответа: {author}.
+Известные имена команды: {people}.
+
+ДЕЛА ИЗ КАРТОЧКИ РАЗБОРА:
+{open_items}
+
+ОТВЕТ АВТОРА:
+«{reply_text}»
+
+Верни СТРОГО JSON:
+{{
+  "update": [
+    {{"id": 1, "owner": "имя или null", "due": "YYYY-MM-DD или null", "waiting_for": "клиент | подрядчик | null", "note": "короткий статус или null"}}
+  ],
+  "close": [
+    {{"id": 2, "reason": "короткая причина закрытия"}}
+  ],
+  "create": [
+    {{"title": "новое дело", "owner": "имя или null", "due": "YYYY-MM-DD или null", "waiting_for": "клиент | подрядчик | null"}}
+  ],
+  "reply": "одна короткая понятная фраза, ЧТО именно обновлено или закрыто (до 180 символов), либо пустая строка"
+}}"""
+
+
+def _tokens(s: str) -> list[str]:
+    return [w for w in re.findall(r"[a-zа-яё0-9]+", (s or "").casefold().replace("ё", "е")) if len(w) >= 3]
+
+
+def _extract_json(raw: str) -> dict | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", s, re.S)
+    if m:
+        s = m.group(1)
+    else:
+        start, end = s.find("{"), s.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            return None
+        s = s[start:end + 1]
+    try:
+        data = json.loads(s)
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
+
+
+def _valid_date(raw) -> date | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        return date.fromisoformat(raw.strip()[:10])
+    except ValueError:
+        return None
+
+
+def _parse_human_date(text: str, today: date) -> date | None:
+    low = (text or "").casefold()
+    if "сегодня" in low:
+        return today
+    if "послезавтра" in low:
+        return today + timedelta(days=2)
+    if "завтра" in low:
+        return today + timedelta(days=1)
+    m = re.search(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b", low)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3)) if m.group(3) else today.year
+        try:
+            cand = date(y, mo, d)
+            if not m.group(3) and cand < today - timedelta(days=60):
+                cand = date(y + 1, mo, d)
+            return cand
+        except ValueError:
+            return None
+    m = re.search(r"\b(\d{1,2})\s+([а-яё]{3,10})\b", low)
+    if m:
+        d = int(m.group(1))
+        word = m.group(2)
+        for prefix, mo in _MONTHS_GEN.items():
+            if word.startswith(prefix):
+                try:
+                    cand = date(today.year, mo, d)
+                    if cand < today - timedelta(days=60):
+                        cand = date(today.year + 1, mo, d)
+                    return cand
+                except ValueError:
+                    return None
+    return None
+
+
+def _clean_waiting(raw) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    return None if val.casefold() in ("", "null", "none", "-", "нет") else val[:40]
+
+
+def _clean_owner(raw, known_people: list[str]) -> str | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or val.casefold() in ("null", "none", "-", "нет"):
+        return None
+    canon = names.canon(val)
+    for p in known_people:
+        if p.casefold() == canon.casefold() or p.casefold().split()[0] == canon.casefold().split()[0]:
+            return p
+    return canon[:40]
+
+
+def _similar_item(open_rows: list[dict], title: str) -> dict | None:
+    wanted = set(_tokens(title))
+    if not wanted:
+        return None
+    best_row, best_ratio = None, 0.0
+    for row in open_rows:
+        existing = set(_tokens(row["title"]))
+        if not existing:
+            continue
+        ratio = len(wanted & existing) / max(1, min(len(wanted), len(existing)))
+        if ratio >= 0.7 and ratio > best_ratio:
+            best_row, best_ratio = row, ratio
+    return best_row
+
+
+def _workdays_between(start: date, end: date) -> int:
+    if end < start:
+        return 0
+    cnt = 0
+    cur = start
+    while cur <= end:
+        if cur.weekday() < 5:
+            cnt += 1
+        cur += timedelta(days=1)
+    return cnt
+
+
+def _movement_date(row: dict, tz) -> date:
+    raw = row.get("last_movement") or row.get("opened_on") or ""
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(tz).date()
+    except ValueError:
+        return date.fromisoformat(raw[:10])
+
+
+def _format_open_items(open_rows: list[dict]) -> str:
+    if not open_rows:
+        return "(нет открытых дел)"
+    lines = []
+    for r in open_rows:
+        parts = [f"#{r['id']} {r['title']}"]
+        if r.get("owner"):
+            parts.append(f"ответственный: {r['owner']}")
+        if r.get("due"):
+            parts.append(f"срок: {r['due']}")
+        if r.get("waiting_for"):
+            parts.append(f"ждём: {r['waiting_for']}")
+        if r.get("details"):
+            parts.append(f"статус: {str(r['details']).strip().splitlines()[-1][:100]}")
+        lines.append("• " + " · ".join(parts))
+    return "\n".join(lines)
+
+
+def _find_person(store, name: str) -> dict | None:
+    target = names.canon(name or "").casefold()
+    if not target:
+        return None
+    for p in store.list_people():
+        pn = (p.get("name") or "").strip().casefold()
+        if pn == target or (pn and pn.split()[0] == target.split()[0]):
+            return p
+    return None
+
+
+def _tag_person(store, person: str) -> str:
+    rec = _find_person(store, person)
+    login = (rec or {}).get("username") or ""
+    if re.fullmatch(r"[A-Za-z0-9_]{5,32}", login):
+        return f"@{login}"
+    return person
+
+
+def _item_question(item: dict, today: date, tz) -> str:
+    due = _valid_date(item.get("due"))
+    mv = _movement_date(item, tz)
+    if (today - mv).days > STALE_DAYS:
+        return f"последнее движение {mv:%d.%m}. Ещё актуально?"
+    if due and due <= today:
+        what = "сегодня срок" if due == today else f"срок прошёл {due:%d.%m}"
+        return f"по этому делу **{what}**. Что уже готово?"
+    if due:
+        return f"в плане стоит **{due:%d.%m}**. Всё в силе?"
+    waiting = (item.get("waiting_for") or "").casefold()
+    if waiting.startswith(("клиент", "подрядчик")):
+        who = "подрядчик" if waiting.startswith("подрядчик") else "клиент"
+        return f"ждём ответ с {mv:%d.%m}. Что говорит {who}?"
+    return f"последнее движение {mv:%d.%m}. Как продвигается дело?"
+
+
+async def sync_project_items(store, llm, prof: dict, tz, *,
+                             now: datetime | None = None,
+                             force: bool = False) -> dict:
+    """Инкрементально синхронизировать дела проекта по новым сообщениям чата."""
+    code = (prof.get("code") or "").strip().casefold()
+    chat_id = prof.get("chat_id")
+    if not code or not isinstance(chat_id, int) or chat_id >= 0:
+        return {"created": 0, "updated": 0, "closed": 0, "skipped": True}
+    if prof.get("mode") != projects_mod.ACTIVE:
+        return {"created": 0, "updated": 0, "closed": 0, "skipped": True}
+    if llm is None or not getattr(llm, "available", False):
+        return {"created": 0, "updated": 0, "closed": 0, "skipped": True}
+
+    local_now = (now or datetime.now(tz)).astimezone(tz)
+    key = f"project_live:sync_rowid:{code}"
+
+    def fetch_messages():
+        last_raw = store.kv_get(key)
+        last_rowid = int(last_raw) if (last_raw and str(last_raw).isdigit()) else 0
+        with store._lock:
+            if last_rowid > 0:
+                rows = store.db.execute(
+                    "SELECT rowid, msg_id, ts, user, text, kind FROM messages "
+                    "WHERE chat_id=? AND rowid>? ORDER BY rowid ASC LIMIT ?",
+                    (chat_id, last_rowid, BATCH_MSG_LIMIT),
+                ).fetchall()
+            else:
+                since = (local_now - timedelta(days=INITIAL_LOOKBACK_DAYS)).astimezone(timezone.utc).isoformat()
+                rows = store.db.execute(
+                    "SELECT rowid, msg_id, ts, user, text, kind FROM messages "
+                    "WHERE chat_id=? AND ts>=? ORDER BY rowid DESC LIMIT ?",
+                    (chat_id, since, INITIAL_MSG_LIMIT),
+                ).fetchall()
+                rows = list(reversed(rows))
+        return last_rowid, [dict(r) for r in rows]
+
+    last_rowid, raw_rows = await asyncio.to_thread(fetch_messages)
+    human_rows = [
+        r for r in raw_rows
+        if r.get("kind") in ("text", "voice")
+        and (r.get("user") or "").strip().casefold() != "сириус"
+        and (r.get("text") or "").strip()
+    ]
+    max_rowid = max((r["rowid"] for r in raw_rows), default=last_rowid)
+    if not human_rows and not force:
+        if max_rowid > last_rowid:
+            store.kv_set(key, str(max_rowid))
+        return {"created": 0, "updated": 0, "closed": 0, "skipped": True}
+    if not human_rows:
+        return {"created": 0, "updated": 0, "closed": 0, "skipped": True}
+
+    items = pi.ProjectItems(store)
+    open_rows = items.list(code, status="open")
+    known_people = [p["name"] for p in store.list_people() if p.get("name")]
+
+    msg_lines = []
+    msg_by_id: dict[int, dict] = {}
+    for r in human_rows:
+        mid = int(r["msg_id"])
+        msg_by_id[mid] = r
+        try:
+            dt = datetime.fromisoformat(r["ts"]).astimezone(tz).strftime("%d.%m %H:%M")
+        except ValueError:
+            dt = (r.get("ts") or "")[:16]
+        msg_lines.append(f"[msg_id={mid} | {dt} | {r.get('user') or '?'}]: {(r.get('text') or '').strip()[:700]}")
+
+    prompt = _SYNC_PROMPT.format(
+        title=projects_mod.display_title(prof),
+        today=local_now.date().isoformat(),
+        weekday=_WEEKDAYS_RU[local_now.weekday()],
+        curators=", ".join(prof.get("curators") or ()) or "не назначены",
+        people=", ".join(known_people[:30]) or "не указаны",
+        open_items=_format_open_items(open_rows),
+        messages="\n".join(msg_lines),
+    )
+    try:
+        with llm_mod.purpose(f"project_sync:{code}"):
+            raw_reply = await llm.run(prompt, task_class="prep", timeout=90)
+    except Exception as exc:
+        log.warning("Синк дел %s не удался: %s", code, exc)
+        return {"created": 0, "updated": 0, "closed": 0, "error": str(exc)}
+
+    data = _extract_json(raw_reply)
+    if data is None:
+        return {"created": 0, "updated": 0, "closed": 0, "error": "bad_json"}
+
+    created, updated, closed = 0, 0, 0
+    open_by_id = {r["id"]: r for r in open_rows}
+    last_msg = human_rows[-1]
+
+    def _mv_ts(msg_id_val) -> str:
+        rec = msg_by_id.get(int(msg_id_val)) if str(msg_id_val or "").lstrip("-").isdigit() else None
+        return (rec or last_msg).get("ts") or local_now.astimezone(timezone.utc).isoformat()
+
+    for entry in data.get("close") or ():
+        if not isinstance(entry, dict):
+            continue
+        iid = entry.get("id")
+        if isinstance(iid, int) and iid in open_by_id:
+            reason = str(entry.get("reason") or "Завершено по переписке").strip()[:160]
+            items.close(code, iid, reason=reason, movement_ts=_mv_ts(entry.get("msg_id")))
+            open_by_id.pop(iid, None)
+            closed += 1
+
+    for entry in data.get("update") or ():
+        if not isinstance(entry, dict):
+            continue
+        iid = entry.get("id")
+        if not isinstance(iid, int) or iid not in open_by_id:
+            continue
+        row = open_by_id[iid]
+        kwargs: dict = {}
+        ow = _clean_owner(entry.get("owner"), known_people)
+        if ow:
+            kwargs["owner"] = ow
+        due = _valid_date(entry.get("due"))
+        if due:
+            kwargs["due"] = due
+        wf = _clean_waiting(entry.get("waiting_for"))
+        if wf:
+            kwargs["waiting_for"] = wf
+        note = str(entry.get("note") or "").strip()[:200]
+        if note:
+            prev = (row.get("details") or "").strip()
+            if note not in prev:
+                kwargs["details"] = (prev + "\n" + note).strip() if prev else note
+        if kwargs:
+            res = items.update(code, iid, movement_ts=_mv_ts(entry.get("msg_id")), **kwargs)
+            if res:
+                open_by_id[iid] = res
+                updated += 1
+
+    current_open = list(open_by_id.values())
+    for entry in data.get("create") or ():
+        if not isinstance(entry, dict):
+            continue
+        title = " ".join(str(entry.get("title") or "").split()).strip(" .")[:110]
+        if len(title) < 4:
+            continue
+        ow = _clean_owner(entry.get("owner"), known_people)
+        due = _valid_date(entry.get("due"))
+        wf = _clean_waiting(entry.get("waiting_for"))
+        dup = _similar_item(current_open, title)
+        if dup is not None:
+            upd: dict = {}
+            if ow and ow != dup.get("owner"):
+                upd["owner"] = ow
+            if due and str(due) != dup.get("due"):
+                upd["due"] = due
+            if wf and wf != dup.get("waiting_for"):
+                upd["waiting_for"] = wf
+            if upd:
+                items.update(code, dup["id"], movement_ts=_mv_ts(entry.get("msg_id")), **upd)
+                updated += 1
+            continue
+        mid = entry.get("msg_id") or last_msg["msg_id"]
+        created_row = items.create(
+            code, title=title, owner=ow, waiting_for=wf, due=due,
+            opened_on=local_now.date(), movement_ts=_mv_ts(mid),
+            source_ref=f"{chat_id}:{mid}",
+        )
+        if created_row:
+            current_open.append(created_row)
+            created += 1
+
+    if max_rowid > last_rowid:
+        store.kv_set(key, str(max_rowid))
+    return {"created": created, "updated": updated, "closed": closed}
+
+
+def render_morning_markdown(store, prof: dict, today: date, tz) -> tuple[str | None, list[list[int]]]:
+    """Собрать лаконичный утренний разбор проекта (группировка по ответственным и срокам)."""
+    code = (prof.get("code") or "").strip().casefold()
+    open_rows = pi.ProjectItems(store).list(code, status="open")
+    if not open_rows:
+        return None, []
+    curators = prof.get("curators") or []
+    fallback_curator = curators[0] if curators else None
+
+    groups: dict[str, list[tuple[dict, str]]] = defaultdict(list)
+    for item in open_rows[:20]:
+        raw_person = item.get("owner") or fallback_curator or "Ответственный не указан"
+        contact = _tag_person(store, raw_person)
+        q = _item_question(item, today, tz)
+        groups[contact].append((item, q))
+
+    lines = [f"📌 **{projects_mod.display_title(prof)} · разбор на {today:%d.%m}**", ""]
+    pairs: list[list[int]] = []
+    for contact, rows in groups.items():
+        lines.append(f"**{contact}**")
+        for item, q in rows:
+            lines.append(f"• **{item['title']}** — {q}")
+            pairs.append([int(item["id"]), int(item["revision"])])
+        lines.append("")
+    lines.append(f"_{FOOTER}_")
+    return "\n".join(lines).strip(), pairs
+
+
+async def notify_curator(store, out, owner_id: int, prof: dict,
+                         curator_name: str, body: str, reason: str,
+                         *, context_pairs: list[list[int]] | None = None,
+                         tz=None) -> str:
+    rec = _find_person(store, curator_name)
+    uid = (rec or {}).get("user_id")
+    if not (rec and rec.get("private_ok") and isinstance(uid, int) and uid > 0 and uid != owner_id):
+        return "no_dm"
+    proj_title = projects_mod.display_title(prof)
+    code = prof.get("code") or ""
+    full_body = f"<b>Проект «{html.escape(proj_title)}»</b>\n\n{html.escape(body)}"
+    try:
+        msg = await out.to(FEATURE).send(uid, full_body, parse_mode="HTML")
+    except Exception as exc:
+        log.warning("Эскалация %s (%s): %s", code, curator_name, type(exc).__name__)
+        return f"error:{type(exc).__name__}"
+    mid = getattr(msg, "message_id", None)
+    if isinstance(mid, int) and mid > 0 and context_pairs:
+        store.kv_set(f"project_live:context:{uid}:{mid}", json.dumps({"project": code, "pairs": context_pairs}))
+        now_iso = datetime.now(tz or timezone.utc).isoformat()
+        store.kv_set(f"project_live:last_dm:{uid}", json.dumps({
+            "project": code, "msg_id": mid, "ts": now_iso, "pairs": context_pairs,
+        }))
+    if prof.get("owner_copy", True) and owner_id:
+        copy_body = (
+            f"Ушло {html.escape(curator_name)} в личку · проект <b>«{html.escape(proj_title)}»</b>\n"
+            f"Причина: {html.escape(reason)}\n\n{html.escape(body)}"
+        )
+        try:
+            await out.to(FEATURE).send(owner_id, copy_body, parse_mode="HTML")
+        except Exception:
+            pass
+    return f"sent:{uid}:{mid or 0}"
+
+
+async def tick_all(store, out, owner_id: int, now: datetime, tz, *,
+                   llm=None, slot_override: str | None = None) -> list[str]:
+    """Пройти по всем активным проектам: 09:30 утренний разбор, 11:00 эскалация."""
+    local = now.astimezone(tz)
+    today = local.date()
+    if today.weekday() >= 5 and slot_override is None:
+        return []
+    slot = slot_override or (
+        "morning" if (local.hour, local.minute) == (9, 30)
+        else ("escalate" if (local.hour, local.minute) == (11, 0) else None)
+    )
+    if slot is None:
+        return []
+    if out.modes.get(FEATURE) == modes_mod.OFF:
+        return []
+
+    results: list[str] = []
+    today_iso = today.isoformat()
+    items = pi.ProjectItems(store)
+
+    for prof in projects_mod.list_projects(store):
+        code = (prof.get("code") or "").strip().casefold()
+        chat_id = prof.get("chat_id")
+        if not code or prof.get("mode") != projects_mod.ACTIVE or not isinstance(chat_id, int) or chat_id >= 0:
+            continue
+        chat_rec = store.get_chat(chat_id)
+        if not chat_rec or chat_rec.get("status") != "active":
+            continue
+
+        if llm is not None:
+            await sync_project_items(store, llm, prof, tz, now=local)
+
+        if slot == "morning":
+            key = f"project_live:delivery:{code}:{today_iso}:morning"
+            if store.kv_get(key):
+                continue
+            md, pairs = render_morning_markdown(store, prof, today, tz)
+            if not md or not pairs:
+                continue
+            sent = await out.to(FEATURE).deliver_markdown(chat_id, md)
+            mid = getattr(sent, "message_id", None)
+            if isinstance(mid, int) and mid > 0:
+                store.kv_set(key, f"sent:{chat_id}:{mid}")
+                store.kv_set(
+                    f"project_live:context:{chat_id}:{mid}",
+                    json.dumps({"project": code, "pairs": pairs}),
+                )
+                results.append(f"{code}:morning:{mid}")
+
+        elif slot == "escalate":
+            open_rows = items.list(code, status="open")
+            stale: list[tuple[str, dict]] = []
+            pairs = []
+            for r in open_rows:
+                mv = _movement_date(r, tz)
+                if (today - mv).days > STALE_DAYS:
+                    continue
+                due = r.get("due")
+                days_quiet = _workdays_between(mv + timedelta(days=1), today)
+                is_ext = (r.get("waiting_for") or "").casefold().startswith(("клиент", "подрядчик"))
+                due_now = bool(due and due <= today_iso)
+                overdue_followup = days_quiet >= 3 if is_ext else (not due and days_quiet >= 2)
+                if due_now or overdue_followup:
+                    esc_key = f"project_live:esc:{code}:{r['id']}:{r['revision']}"
+                    if not store.kv_get(esc_key):
+                        stale.append((esc_key, r))
+                        pairs.append([int(r["id"]), int(r["revision"])])
+            if not stale:
+                continue
+            body = "По проекту есть дела со сроком или без движения ≥2 рабочих дня. Подключишься?\n\n" + "\n".join(
+                f"• {r['title']}" for _, r in stale
+            )
+            for curator in prof.get("curators") or ():
+                receipt = await notify_curator(
+                    store, out, owner_id, prof, curator, body,
+                    reason="срок или нет движения по делам ≥2 рабочих дня",
+                    context_pairs=pairs, tz=tz,
+                )
+                if receipt.startswith("sent:"):
+                    for esc_key, _ in stale:
+                        store.kv_set(esc_key, receipt)
+                    results.append(f"{code}:escalate:{curator}")
+    return results
+
+
+def parse_manual_command(text: str, prof: dict) -> tuple[str, str, str] | None:
+    """Разобрать ручную команду разбора проекта: (op, subject, value)."""
+    aliases = projects_mod.project_aliases(prof)
+    variants = sorted({prof.get("code") or "", *aliases}, key=len, reverse=True)
+    label = "(?:" + "|".join(re.escape(v) for v in variants if v) + ")"
+    s = (text or "").strip()
+    if label != "(?:)":
+        proj_pat = rf"[«\"']?{label}[»\"']?"
+        s = re.sub(rf"^(?:(?:по|для|про|в)\s+)?(?:проекту\s+)?{proj_pat}(?:\s*[:,—-]\s*|\s+)", "", s, flags=re.I)
+        s = re.sub(rf"(?:\s+(?:по|для|про|в)\s+)(?:проекту\s+)?{proj_pat}[.?!]?$", "", s, flags=re.I)
+    s = s.strip(" ?!")
+    if re.fullmatch(r"(?:что (?:у нас )?в разборе|(?:покажи|открой) разбор)", s, re.I):
+        return ("list", "", "")
+    m = re.fullmatch(r"что (?:висит|записано) на (.+)", s, re.I)
+    if m:
+        return ("list", "", m.group(1).strip(" ?!.,"))
+    m = re.fullmatch(rf"(запиши|добавь дело|{_REMOVE_VERBS}|верни)\b\s*[:—-]?\s*(.+)", s, re.I)
+    if m:
+        verb = m.group(1).casefold()
+        op = "add" if verb in ("запиши", "добавь дело") else ("reopen" if verb == "верни" else "close")
+        subj = re.sub(rf"^{_OBJECT_NOISE}", "", m.group(2).strip(), flags=re.I).strip()
+        bits = re.split(r"\s+[—–-]\s+", subj, maxsplit=1) if op == "close" else [subj]
+        return (op, bits[0].strip(), bits[1].strip() if len(bits) == 2 else "")
+    m = re.fullmatch(r"(.+?)\s+(?:[—–-]\s*)?(срок|вед[её]т)\s*[:—-]?\s+(.+)", s, re.I)
+    if m:
+        op = "due" if m.group(2).casefold() == "срок" else "owner"
+        return (op, m.group(1).strip(), m.group(3).strip())
+    return None
+
+
+def _match_item_by_subject(rows: list[dict], subject: str) -> dict | None:
+    wanted = set(_tokens(subject))
+    if not wanted:
+        return None
+    scored = []
+    for r in rows:
+        hay = set(_tokens(r["title"]))
+        hits = sum(1 for w in wanted if any(t == w or (len(w) >= 5 and t.startswith(w[:-2])) for t in hay))
+        if hits:
+            scored.append((hits, r))
+    if not scored:
+        return None
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    if len(scored) > 1 and scored[0][0] == scored[1][0]:
+        return None
+    return scored[0][1]
+
+
+def _can_edit(store, user_id: int, is_owner: bool, prof: dict) -> bool:
+    if is_owner:
+        return True
+    for cur in prof.get("curators") or ():
+        rec = _find_person(store, cur)
+        if rec and rec.get("user_id") == user_id:
+            return True
+    return False
+
+
+def _read_feedback_context(store, message, bot_id: int) -> tuple[str, list[list[int]]] | None:
+    chat = message.chat
+    reply = getattr(message, "reply_to_message", None)
+    parent = getattr(reply, "from_user", None)
+
+    def _unpack(raw: str | None) -> tuple[str, list[list[int]]] | None:
+        if not raw:
+            return None
+        try:
+            d = json.loads(raw)
+            code = (d.get("project") or "").strip().casefold()
+            pairs = d.get("pairs")
+            return (code, pairs) if code and isinstance(pairs, list) and pairs else None
+        except (TypeError, ValueError):
+            return None
+
+    if chat.type == "private":
+        if reply and parent and parent.is_bot and parent.id == bot_id:
+            got = _unpack(store.kv_get(f"project_live:context:{chat.id}:{reply.message_id}"))
+            if got:
+                return got
+        raw_last = store.kv_get(f"project_live:last_dm:{chat.id}")
+        if raw_last:
+            try:
+                d = json.loads(raw_last)
+                ts = datetime.fromisoformat(d["ts"])
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) - ts.astimezone(timezone.utc) <= timedelta(hours=48):
+                    return _unpack(raw_last)
+            except (TypeError, ValueError, KeyError):
+                return None
+        return None
+
+    if reply and parent and parent.is_bot and parent.id == bot_id:
+        return _unpack(store.kv_get(f"project_live:context:{chat.id}:{reply.message_id}"))
+    return None
+
+
+async def handle_command_or_feedback(
+    store, out, llm, cfg, message, text: str, *, bot_id: int, tz, is_owner: bool
+) -> bool:
+    """Обработать ручные команды или ответ на утренний разбор / личную эскалацию."""
+    if out.modes.get(FEATURE) == modes_mod.OFF:
+        return False
+    clean = (text or "").strip()
+    if not clean or not getattr(message, "from_user", None):
+        return False
+
+    items = pi.ProjectItems(store)
+    today = datetime.now(tz).date()
+
+    # 1. Проверяем, является ли сообщение ответом на утренний разбор или эскалацию
+    fb_ctx = _read_feedback_context(store, message, bot_id)
+    prof = None
+    if fb_ctx:
+        prof = projects_mod.project_profile(store, fb_ctx[0])
+    elif message.chat.type != "private":
+        prof = projects_mod.profile_by_chat(store, message.chat.id)
+    else:
+        prof = projects_mod.match_project_in_text(store, clean, active_only=True)
+
+    if not prof or prof.get("mode") != projects_mod.ACTIVE:
+        return False
+    code = prof["code"]
+
+    # 2. Ручная команда («что в разборе», «запиши: ...», «закрой ...», «срок ...», «ведёт ...»)
+    cmd = parse_manual_command(clean, prof)
+    if cmd is not None:
+        op, subj, val = cmd
+        if op == "list":
+            if llm is not None:
+                await sync_project_items(store, llm, prof, tz)
+            rows = items.list(code, status="open")
+            if val:
+                vl = val.casefold()
+                rows = [r for r in rows if (r.get("owner") or "").casefold().startswith(vl[:4])]
+            if not rows:
+                await out.to(FEATURE).reply(message, "В этом разборе открытых дел нет.")
+                return True
+            lines = [f"<b>Открытые дела · {html.escape(projects_mod.display_title(prof))} ({len(rows)})</b>"]
+            for r in rows:
+                line = f"• {html.escape(r['title'])}"
+                if r.get("owner"):
+                    line += f" · {html.escape(r['owner'])}"
+                if r.get("due"):
+                    line += f" · до {html.escape(str(r['due']))}"
+                lines.append(line)
+            await out.to(FEATURE).reply(message, "\n".join(lines), parse_mode="HTML")
+            return True
+
+        if not _can_edit(store, message.from_user.id, is_owner, prof):
+            await out.to(FEATURE).reply(message, "Править дела могут владелец и назначенные кураторы проекта.")
+            return True
+
+        if op == "add":
+            due = _parse_human_date(subj, today)
+            author = store.person_name(message.from_user.id) or (message.from_user.first_name or "?")
+            created = items.create(code, title=subj, owner=author, due=due, opened_on=today)
+            extra = f" (срок до {due:%d.%m})" if due else ""
+            await out.to(FEATURE).reply(message, html.escape(f"Записал дело «{created['title']}»{extra}."))
+            return True
+
+        pool = items.list(code, status="closed") if op == "reopen" else items.list(code, status="open")
+        target = _match_item_by_subject(pool, subj)
+        if target is None:
+            await out.to(FEATURE).reply(message, "Не нашёл однозначного дела по этому названию. Уточни, о каком речь.")
+            return True
+        if op == "close":
+            reason = val or "Снято по запросу"
+            items.close(code, target["id"], reason=reason)
+            await out.to(FEATURE).reply(message, html.escape(f"Закрыл дело «{target['title']}» ({reason})."))
+            return True
+        if op == "reopen":
+            items.reopen(code, target["id"])
+            await out.to(FEATURE).reply(message, html.escape(f"Вернул в разбор дело «{target['title']}»."))
+            return True
+        if op == "due":
+            due = _parse_human_date(val, today)
+            if due is None:
+                await out.to(FEATURE).reply(message, "Укажи дату срока, например 07.12 или «завтра».")
+                return True
+            items.update(code, target["id"], due=due)
+            await out.to(FEATURE).reply(message, html.escape(f"Обновил срок по делу «{target['title']}» → до {due:%d.%m}."))
+            return True
+        if op == "owner":
+            owner_name = _clean_owner(val, [p["name"] for p in store.list_people() if p.get("name")]) or val
+            items.update(code, target["id"], owner=owner_name)
+            await out.to(FEATURE).reply(message, html.escape(f"Обновил ответственного по делу «{target['title']}» → {owner_name}."))
+            return True
+
+    # 3. Естественный ответ словами на утренний разбор или личную эскалацию
+    if fb_ctx is None or llm is None or not getattr(llm, "available", False):
+        return False
+    if "?" in clean and _PURE_QUESTION_RE.search(clean) and not _ACTION_HINT_RE.search(clean):
+        return False
+
+    shown_ids = {int(p[0]) for p in fb_ctx[1] if isinstance(p, (list, tuple)) and p}
+    shown_rows = [r for r in items.list(code, status="open") if r["id"] in shown_ids]
+    if not shown_rows:
+        return False
+
+    author = store.person_name(message.from_user.id) or (message.from_user.first_name or "?")
+    known_people = [p["name"] for p in store.list_people() if p.get("name")]
+    now = datetime.now(tz)
+    prompt = _FEEDBACK_PROMPT.format(
+        title=projects_mod.display_title(prof),
+        today=now.date().isoformat(),
+        weekday=_WEEKDAYS_RU[now.weekday()],
+        author=author,
+        people=", ".join(known_people[:30]) or "не указаны",
+        open_items=_format_open_items(shown_rows),
+        reply_text=clean[:800],
+    )
+    try:
+        with llm_mod.purpose(f"project_feedback:{code}"):
+            raw_reply = await llm.run(prompt, task_class="prep", timeout=45)
+    except Exception:
+        return False
+    data = _extract_json(raw_reply)
+    if not data:
+        return False
+
+    shown_by_id = {r["id"]: r for r in shown_rows}
+    can_ed = _can_edit(store, message.from_user.id, is_owner, prof)
+    notes: list[str] = []
+
+    for entry in data.get("close") or ():
+        if not isinstance(entry, dict):
+            continue
+        iid = entry.get("id")
+        if isinstance(iid, int) and iid in shown_by_id and can_ed:
+            row = shown_by_id[iid]
+            reason = str(entry.get("reason") or "Подтвердили в ответе на разбор").strip()[:160]
+            items.close(code, iid, reason=reason)
+            notes.append(f"Закрыл дело «{row['title']}» ({reason}).")
+
+    for entry in data.get("update") or ():
+        if not isinstance(entry, dict):
+            continue
+        iid = entry.get("id")
+        if not isinstance(iid, int) or iid not in shown_by_id:
+            continue
+        row = shown_by_id[iid]
+        kwargs = {}
+        diff_parts = []
+        ow = _clean_owner(entry.get("owner"), known_people)
+        if ow:
+            kwargs["owner"] = ow
+            if ow != row.get("owner"):
+                diff_parts.append(f"ответственный → {ow}")
+        due = _valid_date(entry.get("due"))
+        if due:
+            kwargs["due"] = due
+            if str(due) != row.get("due"):
+                diff_parts.append(f"срок → до {due:%d.%m}")
+        wf = _clean_waiting(entry.get("waiting_for"))
+        if wf:
+            kwargs["waiting_for"] = wf
+            if wf != row.get("waiting_for"):
+                diff_parts.append(f"ждём: {wf}")
+        note = str(entry.get("note") or "").strip()[:200]
+        if note:
+            prev = (row.get("details") or "").strip()
+            if note not in prev:
+                kwargs["details"] = (prev + "\n" + note).strip() if prev else note
+                diff_parts.append(f"статус: «{note[:120]}»")
+        if kwargs:
+            items.update(code, iid, **kwargs)
+            what = "; ".join(diff_parts) if diff_parts else "обновлён ход дела"
+            notes.append(f"Обновил ход дела «{row['title']}» — {what}.")
+
+    if not notes:
+        return False
+    reply_msg = str(data.get("reply") or "").strip()[:240] or "\n".join(notes)
+    await out.to(FEATURE).reply(message, html.escape(reply_msg))
+    return True

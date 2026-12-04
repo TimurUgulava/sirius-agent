@@ -193,6 +193,111 @@ def run_tests() -> int:
             check(len(rm_parts) == 1 and rm_heads and rm_heads[0].size == 4 and len(rm_spacers) == 2,
                   "Rich-ответы: компактный заголовок 4-го уровня и пустые строки между пунктами")
 
+        # 8. Активные проектные чаты: синк дел, утренний разбор, ответы и эскалации
+        import asyncio
+        import json
+        from types import SimpleNamespace as _S
+        from sirius import project_items as pi_mod, project_live, projects as projects_mod
+
+        st_p = store_mod.Store(root / "var" / "proj.sqlite3")
+        m_p = modes.Modes(st_p, owner_id=777)
+        m_p.bootstrap({})
+        tz = ZoneInfo("Europe/Moscow")
+        proj_cid = -100777888
+        curator_uid = 55501
+        owner_uid = 777
+        st_p.register_chat(proj_cid, "Внут_AlphaClient_Проект", status="active")
+        st_p.touch_person(curator_uid, "maria_lead", "Мария", private_ok=True)
+        st_p.touch_person(55502, "ivan_dev", "Иван", private_ok=True)
+        projects_mod.register_project(
+            st_p, proj_cid, "Внут_AlphaClient_Проект", code="alphaclient",
+            mode=projects_mod.ACTIVE, curators=["Мария"], owner_copy=True,
+        )
+        st_p.save_message(proj_cid, 101, curator_uid, "Мария", "maria_lead",
+                          "Тексты готовит Иван, дедлайн 07.12. Отчёт клиенту 08.12.", index_memory=True)
+
+        class _FakeLLM:
+            available = True
+            def __init__(self, resps): self.resps, self.calls = list(resps), 0
+            async def run(self, prompt, **kw):
+                self.calls += 1
+                return self.resps.pop(0) if self.resps else "{}"
+
+        class _FakeOut:
+            def __init__(self):
+                self.modes = m_p
+                self.sent = []
+                self._mid = 400
+            def to(self, feat):
+                parent = self
+                class _Sc:
+                    async def deliver_markdown(self, cid, md, **kw):
+                        parent._mid += 1
+                        parent.sent.append(("md", cid, md))
+                        return _S(message_id=parent._mid)
+                    async def send(self, cid, txt, **kw):
+                        parent._mid += 1
+                        parent.sent.append(("send", cid, txt))
+                        return _S(message_id=parent._mid)
+                    async def reply(self, msg, txt, **kw):
+                        parent._mid += 1
+                        parent.sent.append(("reply", msg.chat.id, txt))
+                        return _S(message_id=parent._mid)
+                return _Sc()
+
+        f_llm = _FakeLLM([json.dumps({
+            "create": [
+                {"title": "Подготовить тексты", "owner": "Иван", "due": "2026-12-07", "waiting_for": None, "msg_id": 101},
+                {"title": "Отчёт клиенту", "owner": "Мария", "due": "2026-12-08", "waiting_for": None, "msg_id": 101},
+            ], "update": [], "close": [],
+        }, ensure_ascii=False)])
+        f_out = _FakeOut()
+        res_m = asyncio.run(project_live.tick_all(
+            st_p, f_out, owner_uid, datetime(2026, 12, 4, 9, 30, tzinfo=tz), tz, llm=f_llm,
+        ))
+        p_items = pi_mod.ProjectItems(st_p).list("alphaclient", status="open")
+        check(len(p_items) == 2 and len(res_m) == 1 and "@ivan_dev" in f_out.sent[0][2],
+              "публичный Сириус: автосинк дел из чата и утренний разбор в 09:30")
+
+        # Ответ на утренний разбор обновляет дело с понятным текстом
+        card_mid = int(res_m[0].split(":")[-1])
+        fb_llm = _FakeLLM([json.dumps({
+            "update": [{"id": p_items[0]["id"], "due": "2026-12-09", "note": "Иван дописывает, сдвинули срок"}],
+            "close": [], "create": [], "reply": "",
+        }, ensure_ascii=False)])
+        rep_msg = _S(
+            chat=_S(id=proj_cid, type="supergroup"),
+            from_user=_S(id=curator_uid, is_bot=False, username="maria_lead", first_name="Мария"),
+            message_id=105,
+            reply_to_message=_S(message_id=card_mid, from_user=_S(id=9999, is_bot=True)),
+        )
+        ok_fb = asyncio.run(project_live.handle_command_or_feedback(
+            st_p, f_out, fb_llm, cfg, rep_msg, "Тексты перенесли на 09.12",
+            bot_id=9999, tz=tz, is_owner=False,
+        ))
+        check(ok_fb and pi_mod.ProjectItems(st_p).get("alphaclient", p_items[0]["id"])["due"] == "2026-12-09"
+              and "срок → до 09.12" in f_out.sent[-1][2],
+              "публичный Сириус: ответ на утренний разбор обновляет дело и объясняет, что изменилось")
+
+        # Эскалация куратору в 11:00 + дубль владельцу (будущий срок не эскалируется раньше времени)
+        with st_p._lock, st_p.db:
+            st_p.db.execute("UPDATE project_items SET last_movement=? WHERE id=?",
+                            ("2026-12-01T09:00:00+00:00", p_items[1]["id"]))
+        f_out.sent.clear()
+        esc_early = asyncio.run(project_live.tick_all(
+            st_p, f_out, owner_uid, datetime(2026, 12, 4, 11, 0, tzinfo=tz), tz,
+        ))
+        check(esc_early == [], "публичный Сириус: дело с будущим сроком не эскалируется раньше срока")
+        with st_p._lock, st_p.db:
+            st_p.db.execute("UPDATE project_items SET due='2026-12-04' WHERE id=?", (p_items[1]["id"],))
+        esc_r = asyncio.run(project_live.tick_all(
+            st_p, f_out, owner_uid, datetime(2026, 12, 4, 11, 0, tzinfo=tz), tz,
+        ))
+        sent_cids = [c for _, c, _ in f_out.sent]
+        check(esc_r == ["alphaclient:escalate:Мария"] and curator_uid in sent_cids and owner_uid in sent_cids,
+              "публичный Сириус: эскалация в 11:00 куратору и копия владельцу")
+        st_p.close()
+
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1
 

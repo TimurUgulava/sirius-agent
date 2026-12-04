@@ -142,7 +142,11 @@ class Brain:
                 return
 
         placeholder = await out.to("qa").reply(message, "🧠 Секунду…")
+        from . import project_items as pi_mod, projects as projects_mod
+        project_prof = None if is_private else projects_mod.profile_by_chat(self.store, chat_id)
         plan = await self._prepare(question, asker_name, chat_id)
+        if project_prof and plan.route == "board":
+            plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
         if plan.route == "chat" and sees_closed and self._is_chat_status_question(question):
             plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
         persona = prompts.build_persona(self.cfg.profile, is_owner=is_owner, asker_name=asker_name)
@@ -216,6 +220,29 @@ class Brain:
                         used_sources.append({"kind": "wiki", "ref": node["rel_path"], "ts": node.get("updated", "")})
 
                 frag_txt = self._format_hits(hits, used_sources, wiki_out=wiki_chunks)
+                if project_prof:
+                    proj_blocks: list[str] = []
+                    open_rows = pi_mod.ProjectItems(self.store).list(project_prof["code"], status="open")
+                    if open_rows:
+                        p_lines = [f"[Открытые дела проекта {projects_mod.display_title(project_prof)} ({len(open_rows)})]"]
+                        for r in open_rows[:12]:
+                            ln = "• " + r["title"]
+                            if r.get("owner"):
+                                ln += f" · {r['owner']}"
+                            if r.get("due"):
+                                ln += f" · до {r['due']}"
+                            p_lines.append(ln)
+                        proj_blocks.append("\n".join(p_lines))
+                    recent_p = self.store.recent_messages(chat_id, limit=25)
+                    if recent_p:
+                        c_lines = ["[Последние сообщения этого проектного чата]"]
+                        for r in recent_p:
+                            if (r.get("text") or "").strip():
+                                c_lines.append(f"[{(r.get('ts') or '')[:16].replace('T', ' ')}] {r['user']}: {r['text'][:350]}")
+                        if len(c_lines) > 1:
+                            proj_blocks.append("\n".join(c_lines))
+                    if proj_blocks:
+                        frag_txt = "\n\n".join(proj_blocks) + ("\n\n" + frag_txt if frag_txt else "")
                 if sees_closed and self._is_chat_status_question(question):
                     chats_snap = self._owner_chats_snapshot()
                     if chats_snap:

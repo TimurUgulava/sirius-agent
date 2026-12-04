@@ -159,6 +159,23 @@ CREATE TABLE IF NOT EXISTS wiki_edges (
     PRIMARY KEY (src_slug, dst_slug, rel_type)
 );
 
+CREATE TABLE IF NOT EXISTS project_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL,
+    title TEXT NOT NULL,
+    owner TEXT,
+    waiting_for TEXT,
+    due TEXT,
+    details TEXT,
+    status TEXT NOT NULL DEFAULT 'open', -- open | closed | removed
+    reason TEXT,
+    opened_on TEXT NOT NULL,
+    last_movement TEXT NOT NULL,
+    source_ref TEXT,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_project_items_proj ON project_items (project, status);
+
 CREATE TABLE IF NOT EXISTS reply_sources (
     chat_id INTEGER NOT NULL,
     msg_id INTEGER NOT NULL,
