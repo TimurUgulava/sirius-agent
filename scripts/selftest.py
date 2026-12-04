@@ -286,7 +286,7 @@ def run_tests() -> int:
               and apply_btn.startswith("plp:apply:") and "срок → до 09.12" in f_out.sent[-1][2],
               "публичный Сириус: ответ на утренний разбор предлагает правку через кнопку «Применить»")
         edited = []
-        async def _fake_edit(t): edited.append(t)
+        async def _fake_edit(t, **kw): edited.append(t)
         async def _fake_ans(t="", **kw): pass
         cb_p = _S(data=apply_btn, from_user=rep_msg.from_user,
                   message=_S(chat=_S(id=proj_cid), edit_text=_fake_edit), answer=_fake_ans)

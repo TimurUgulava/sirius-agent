@@ -104,9 +104,9 @@ _SYNC_PROMPT = """Ты ассистент проектного менеджме�
 1. Создавай дело (`create`) только для явных незакрытых задач, договорённостей, дедлайнов или ожиданий клиента/подрядчика.
 2. НЕ создавай дело для уже завершённых/согласованных этапов (например: «сходится», «проверила, всё верно» — если такое дело уже открыто, ОБЯЗАТЕЛЬНО закрой его через `close`, а не просто добавляй заметку).
 3. НЕ создавай дела из болтовни, приветствий, благодарностей, просьб к боту поставить/отменить напоминание (для этого есть отдельный планировщик напоминаний) и обсуждения настроек бота. НО если участник обращается к боту и сообщает статус, сдвиг, ожидание или уточнение по делу — ОБЯЗАТЕЛЬНО обнови соответствующее дело через `update` (или `close`/`create`).
-4. НЕ дублируй открытые дела — используй `update`.
-5. Для `owner` используй имя того участника чата, кто реально делает задачу или взял её на себя (из списка команды или из подписи автора сообщения). НЕ перевешивай задачи другого участника на куратора проекта.
-6. Если изменений нет — верни {{"create": [], "update": [], "close": []}}."""
+4. НЕ дублируй открытые дела — если в чате уточнили формулировку, статус или ожидание по уже открытой теме, используй `update` по существующему делу, а НЕ создавай дубль через `create`.
+5. Для `owner` используй имя того участника чата, кто реально делает задачу или ведёт общение с клиентом (из списка команды или из подписи автора сообщения). НЕ перевешивай задачи другого участника на куратора проекта и НЕ назначай ответственным автора поясняющей реплики, если по переписке с клиентом общается другой человек.
+6. Ставь `waiting_for: "подрядчик"` только для внешних подрядчиков — НЕ ставь `"подрядчик"` на сотрудников из списка команды. Если изменений нет — верни {{"create": [], "update": [], "close": []}}."""
 
 _FEEDBACK_PROMPT = """Участник проекта «{title}» ответил на сообщение с разбором открытых дел.
 
@@ -932,7 +932,9 @@ def _build_proposal(
     code = (prof.get("code") or "").strip().casefold()
     open_by_id = {r["id"]: r for r in open_rows}
     actions: list[dict] = []
-    preview_lines: list[str] = []
+    close_blocks: list[str] = []
+    update_blocks: list[str] = []
+    create_blocks: list[str] = []
 
     for entry in data.get("close") or ():
         if not isinstance(entry, dict):
@@ -942,7 +944,7 @@ def _build_proposal(
             row = open_by_id[iid]
             reason = str(entry.get("reason") or "Подтвердили в чате").strip()[:160]
             actions.append({"op": "close", "id": iid, "title": row["title"], "reason": reason})
-            preview_lines.append(f"• Закрыть «{row['title']}» ({reason})")
+            close_blocks.append(f"• <b>{html.escape(row['title'])}</b>\n  ↳ {html.escape(reason)}")
 
     closed_ids = {a["id"] for a in actions if a["op"] == "close"}
     for entry in data.get("update") or ():
@@ -974,8 +976,9 @@ def _build_proposal(
                 diff_parts.append(f"статус: «{note[:120]}»")
         if not fields:
             continue
-        actions.append({"op": "update", "id": iid, "title": row["title"], "fields": fields, "diff": "; ".join(diff_parts)})
-        preview_lines.append(f"• Обновить «{row['title']}» — {'; '.join(diff_parts)}")
+        diff_str = "; ".join(diff_parts)
+        actions.append({"op": "update", "id": iid, "title": row["title"], "fields": fields, "diff": diff_str})
+        update_blocks.append(f"• <b>{html.escape(row['title'])}</b>\n  ↳ {html.escape(diff_str)}")
 
     existing_open = [r for r in open_rows if r["id"] not in closed_ids]
     for entry in data.get("create") or ():
@@ -988,12 +991,13 @@ def _build_proposal(
         due = _valid_date(entry.get("due"))
         wf = _clean_waiting(entry.get("waiting_for"))
         meta = [x for x in (
-            f"ответственный: {ow}" if ow else "",
-            f"срок до {due:%d.%m}" if due else "",
+            ow or "",
+            f"до {due:%d.%m}" if due else "",
             f"ждём: {wf}" if wf else "",
         ) if x]
         actions.append({"op": "create", "title": title, "owner": ow, "due": due.isoformat() if due else None, "waiting_for": wf})
-        preview_lines.append(f"• Записать «{title}»" + (f" ({', '.join(meta)})" if meta else ""))
+        sub = f"\n  ↳ {html.escape(' · '.join(meta))}" if meta else ""
+        create_blocks.append(f"• <b>{html.escape(title)}</b>{sub}")
 
     if not actions:
         return None
@@ -1003,14 +1007,21 @@ def _build_proposal(
         "actions": actions, "sync_rowid_to": sync_rowid_to,
         "show_card_after": show_card_after, "used": False,
     }
-    preview = f"Обновить разбор по {projects_mod.display_title(prof)}?\n\n" + "\n".join(preview_lines)
+    sections: list[str] = [f"<b>📝 Обновить разбор · {html.escape(projects_mod.display_title(prof))}?</b>"]
+    if update_blocks:
+        sections.append("<b>Обновить:</b>\n" + "\n\n".join(update_blocks))
+    if create_blocks:
+        sections.append("<b>Новые дела:</b>\n" + "\n\n".join(create_blocks))
+    if close_blocks:
+        sections.append("<b>Закрыть:</b>\n" + "\n\n".join(close_blocks))
+    preview = "\n\n".join(sections)
     return proposal, preview
 
 
 async def _send_proposal(store, out, message, proposal: dict, preview: str) -> str:
     token = secrets.token_hex(6)
     store.kv_set(_proposal_key(token), json.dumps(proposal, ensure_ascii=False))
-    await out.to(FEATURE).reply(message, html.escape(preview), reply_markup=_proposal_keyboard(token))
+    await out.to(FEATURE).reply(message, preview, parse_mode="HTML", reply_markup=_proposal_keyboard(token))
     return token
 
 
@@ -1103,9 +1114,9 @@ async def handle_callback(store, out, cb, tz, *, is_owner: bool = False) -> bool
         return True
 
     notes = apply_proposal(store, proposal, tz)
-    body = ("Применил:\n" + "\n".join("• " + n for n in notes)) if notes else "Изменений не потребовалось — всё уже актуально."
+    body = ("<b>✅ Применил:</b>\n\n" + "\n\n".join("• " + html.escape(n) for n in notes)) if notes else "Изменений не потребовалось — всё уже актуально."
     if msg is not None:
-        await msg.edit_text(body)
+        await msg.edit_text(body, parse_mode="HTML")
     await cb.answer("Применил")
 
     if proposal.get("show_card_after") and prof and msg is not None:
