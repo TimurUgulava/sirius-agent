@@ -90,7 +90,7 @@ class Brain:
             m = re.search(r"\{.*\}", raw, flags=re.S)
             data = json.loads(m.group(0) if m else raw)
             route = forced or str(data.get("route") or "memory").strip().lower()
-            if route not in ("board", "memory", "chat"):
+            if route not in ("board", "memory", "chat", "guide"):
                 route = "memory"
             if route == "board" and not self.board.is_configured():
                 route = "memory"
@@ -147,37 +147,17 @@ class Brain:
         # Вопросы владельца в личке о старте, подключении чатов, интеграциях и настройке самого Сириуса:
         # отвечаем как умный гид по реальному состоянию подключений, а не ищем в пустой вики команды.
         if is_owner and is_private and self._is_self_onboarding_question(question):
-            try:
-                recent_rows = self.store.recent_messages(chat_id, limit=6)
-                recent_txt = "\n".join(f"{r['user']}: {r['text'][:200]}" for r in recent_rows)
-                prompt = prompts.SELF_GUIDE_PROMPT.format(
-                    persona=persona,
-                    format_note=prompts.FORMAT_NOTE,
-                    asker=asker_name,
-                    question=question,
-                    self_status=self._owner_self_status(),
-                    chat=recent_txt or "пусто",
-                )
-                with llm_mod.purpose("qa:self_guide"):
-                    reply_md = await self._generate_with_stream(
-                        prompt, "qa_fast", out, placeholder, is_group=False, allow_stream=False
-                    )
-                with outbox.capture() as sent_ids:
-                    stream_fin = outbox.AnswerStream(out, "qa", placeholder, is_group=False)
-                    await stream_fin.finish(reply_md)
-                self.store.log_event("qa", str(message.from_user.id), True, detail="self_guide")
-            except Exception as e:
-                log.exception("Ошибка ответа гида онбординга")
-                err_text = f"Не удалось собрать ответ: {fmt.to_html(str(e)[:220])}"
-                if placeholder:
-                    await out.to("qa").edit(placeholder, err_text)
-                else:
-                    await out.to("qa").reply(message, err_text)
+            await self._reply_self_guide(message, chat_id, question, asker_name, persona, out, placeholder)
             return
 
         from . import project_items as pi_mod, projects as projects_mod
         project_prof = None if is_private else projects_mod.profile_by_chat(self.store, chat_id)
         plan = await self._prepare(question, asker_name, chat_id)
+        if plan.route == "guide" and is_owner and is_private:
+            await self._reply_self_guide(message, chat_id, question, asker_name, persona, out, placeholder)
+            return
+        if plan.route == "guide":
+            plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
         if project_prof and plan.route == "board":
             plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
         if plan.route == "chat" and sees_closed and self._is_chat_status_question(question):
@@ -281,6 +261,11 @@ class Brain:
                     chats_snap = self._owner_chats_snapshot()
                     if chats_snap:
                         frag_txt = chats_snap + ("\n\n" + frag_txt if frag_txt else "")
+                if is_owner and is_private:
+                    # Страховка на случай фолбэка _prepare или нестандартной формулировки новичка:
+                    # владелец в личке всегда видит реальный статус Сириуса и механику подключения.
+                    status_block = "[Актуальный статус самого Сириуса и инструкция подключения]\n" + self._owner_self_status()
+                    frag_txt = status_block + ("\n\n" + frag_txt if frag_txt else "")
                 prompt = prompts.MEMORY_QA_PROMPT.format(
                     persona=persona,
                     format_note=prompts.FORMAT_NOTE,
@@ -332,20 +317,51 @@ class Brain:
         self.store.set_board_cache(self.board.serialize_snapshot(snap))
         return snap
 
+    async def _reply_self_guide(self, message, chat_id: int, question: str, asker_name: str,
+                                persona: str, out: outbox.Outbox, placeholder) -> None:
+        try:
+            recent_rows = self.store.recent_messages(chat_id, limit=6)
+            recent_txt = "\n".join(f"{r['user']}: {r['text'][:200]}" for r in recent_rows)
+            prompt = prompts.SELF_GUIDE_PROMPT.format(
+                persona=persona,
+                format_note=prompts.FORMAT_NOTE,
+                asker=asker_name,
+                question=question,
+                self_status=self._owner_self_status(),
+                chat=recent_txt or "пусто",
+            )
+            with llm_mod.purpose("qa:self_guide"):
+                reply_md = await self._generate_with_stream(
+                    prompt, "qa_fast", out, placeholder, is_group=False, allow_stream=False
+                )
+            with outbox.capture():
+                stream_fin = outbox.AnswerStream(out, "qa", placeholder, is_group=False)
+                await stream_fin.finish(reply_md)
+            self.store.log_event("qa", str(message.from_user.id), True, detail="self_guide")
+        except Exception as e:
+            log.exception("Ошибка ответа гида онбординга")
+            err_text = f"Не удалось собрать ответ: {fmt.to_html(str(e)[:220])}"
+            if placeholder:
+                await out.to("qa").edit(placeholder, err_text)
+            else:
+                await out.to("qa").reply(message, err_text)
+
     @staticmethod
     def _is_self_onboarding_question(question: str) -> bool:
-        """Вопросы владельца про запуск, подключение и настройку самого Сириуса."""
+        """Вопросы владельца про запуск, подключение и настройку самого Сириуса (устойчиво к ошибкам STT)."""
         low = (question or "").casefold().strip()
         if not low:
             return False
         patterns = (
-            r"(чего|что)\s+(тебе\s+)?не\s+хватает",
+            r"(чего|что)\s+(теб[ея]\s+|нам\s+|ещё\s+|еще\s+)?не\s+хватает",
+            r"не\s+хватает\s+.*(старт|нача|работ|запуск)",
+            r"(что|чего)\s+(нам\s+|теб[ея]\s+)?(нужно|надо)\s+.*(старт|нача\w*|запуск)",
             r"с\s+чего\s+(нам\s+)?нач(ать|нём|нем)",
             r"как\s+(нам\s+)?(с\s+тобой\s+)?начать\s+работ",
             r"как\s+(тебя|сириус\w*|бота)?\s*(подключ|добав|настро|запуст|перенес|перевез)",
-            r"(тебя|сириус\w*|бота)\s+(нужно|надо|можно)?\s*(подключ|добав)\w*\s*(к\s+чат|в\s+чат|в\s+групп|к\s+доск|к\s+зум|к\s+zoom|к\s+vps|на\s+vps|на\s+сервер)",
-            r"(подключ\w*|добав\w*)\s+(к\s+чат|в\s+чат|в\s+групп|доск\w*|трекер|zoom|зум|fireflies|deepgram)",
-            r"(перенес\w*|перевез\w*)\s+.*(vps|впс|сервер)",
+            r"(к\s+чат\w*|в\s+чат\w*|в\s+групп\w*).*(подключ|добав)",
+            r"(подключ|добав)\w*.*(к\s+чат\w*|в\s+чат\w*|в\s+групп\w*|доск\w*|трекер|zoom|зум|fireflies|deepgram)",
+            r"(перенес\w*|перевез\w*).*(vps|впс|сервер)",
             r"(какие|что\s+за)\s+команд",
             r"что\s+(у\s+тебя\s+)?(уже\s+)?подключен",
             r"(дальнейш\w*|следующ\w*)\s+шаг\w*.*(настройк|запуск|подключ|старт|работ)",
