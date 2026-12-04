@@ -307,6 +307,27 @@ def run_tests() -> int:
               "Brain._is_chat_status_question не падает на свободном вопросе владельца")
         check(brain_test._is_chat_status_question("Что сейчас происходит в чате Проект Альфа?") is True,
               "Brain._is_chat_status_question распознаёт вопрос по подключённому чату")
+
+        # 12. Самосознание и гид онбординга: вопросы новичка о чатах, старте и настройке
+        check(brain_test._is_self_onboarding_question("А чего тебе не хватает для того, чтобы начать?") is True,
+              "гид онбординга перехватывает «чего тебе не хватает, чтобы начать»")
+        check(brain_test._is_self_onboarding_question("Как тебя подключить к чату команды?") is True,
+              "гид онбординга перехватывает вопрос про подключение к чату")
+        check(brain_test._is_self_onboarding_question("Как перенести тебя на VPS?") is True,
+              "гид онбординга перехватывает вопрос про переезд на VPS")
+        check(brain_test._is_self_onboarding_question("Что мы решили по клиенту Альфа на прошлой неделе?") is False,
+              "гид онбординга не перехватывает рабочие вопросы по памяти команды")
+
+        # При 0 чатах _owner_self_status и _owner_chats_snapshot честно говорят про 0 чатов и инструкцию
+        empty_st = store_mod.Store(Path(tmp) / "empty.sqlite3")
+        empty_brain = answer_mod.Brain(cfg, empty_st, _FakeLLM([]), wm, None, None)
+        status_zero = empty_brain._owner_self_status()
+        snap_zero = empty_brain._owner_chats_snapshot()
+        check("Подключённых рабочих чатов: 0" in status_zero and "Group Privacy" in status_zero,
+              "паспорт состояния при 0 чатах явно подсказывает добавить бота в чат и выключить Group Privacy")
+        check("Подключённых групповых чатов сейчас: 0" in snap_zero,
+              "_owner_chats_snapshot при 0 чатах возвращает справку, а не пустую строку")
+        empty_st.close()
         st_p.close()
 
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")

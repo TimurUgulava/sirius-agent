@@ -142,6 +142,39 @@ class Brain:
                 return
 
         placeholder = await out.to("qa").reply(message, "🧠 Секунду…")
+        persona = prompts.build_persona(self.cfg.profile, is_owner=is_owner, asker_name=asker_name)
+
+        # Вопросы владельца в личке о старте, подключении чатов, интеграциях и настройке самого Сириуса:
+        # отвечаем как умный гид по реальному состоянию подключений, а не ищем в пустой вики команды.
+        if is_owner and is_private and self._is_self_onboarding_question(question):
+            try:
+                recent_rows = self.store.recent_messages(chat_id, limit=6)
+                recent_txt = "\n".join(f"{r['user']}: {r['text'][:200]}" for r in recent_rows)
+                prompt = prompts.SELF_GUIDE_PROMPT.format(
+                    persona=persona,
+                    format_note=prompts.FORMAT_NOTE,
+                    asker=asker_name,
+                    question=question,
+                    self_status=self._owner_self_status(),
+                    chat=recent_txt or "пусто",
+                )
+                with llm_mod.purpose("qa:self_guide"):
+                    reply_md = await self._generate_with_stream(
+                        prompt, "qa_fast", out, placeholder, is_group=False, allow_stream=False
+                    )
+                with outbox.capture() as sent_ids:
+                    stream_fin = outbox.AnswerStream(out, "qa", placeholder, is_group=False)
+                    await stream_fin.finish(reply_md)
+                self.store.log_event("qa", str(message.from_user.id), True, detail="self_guide")
+            except Exception as e:
+                log.exception("Ошибка ответа гида онбординга")
+                err_text = f"Не удалось собрать ответ: {fmt.to_html(str(e)[:220])}"
+                if placeholder:
+                    await out.to("qa").edit(placeholder, err_text)
+                else:
+                    await out.to("qa").reply(message, err_text)
+            return
+
         from . import project_items as pi_mod, projects as projects_mod
         project_prof = None if is_private else projects_mod.profile_by_chat(self.store, chat_id)
         plan = await self._prepare(question, asker_name, chat_id)
@@ -149,7 +182,6 @@ class Brain:
             plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
         if plan.route == "chat" and sees_closed and self._is_chat_status_question(question):
             plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
-        persona = prompts.build_persona(self.cfg.profile, is_owner=is_owner, asker_name=asker_name)
         used_sources: list[dict] = []
         pending_actions: list[dict] = []
 
@@ -157,6 +189,8 @@ class Brain:
             if plan.route == "chat":
                 recent_rows = self.store.recent_messages(chat_id, limit=8)
                 recent_txt = "\n".join(f"{r['user']}: {r['text'][:200]}" for r in recent_rows)
+                if is_owner and is_private:
+                    recent_txt = self._owner_self_status() + ("\n\n" + recent_txt if recent_txt else "")
                 prompt = prompts.CHITCHAT_PROMPT.format(
                     persona=persona, question=question, asker=asker_name, chat=recent_txt or "пусто"
                 )
@@ -298,6 +332,74 @@ class Brain:
         self.store.set_board_cache(self.board.serialize_snapshot(snap))
         return snap
 
+    @staticmethod
+    def _is_self_onboarding_question(question: str) -> bool:
+        """Вопросы владельца про запуск, подключение и настройку самого Сириуса."""
+        low = (question or "").casefold().strip()
+        if not low:
+            return False
+        patterns = (
+            r"(чего|что)\s+(тебе\s+)?не\s+хватает",
+            r"с\s+чего\s+(нам\s+)?нач(ать|нём|нем)",
+            r"как\s+(нам\s+)?(с\s+тобой\s+)?начать\s+работ",
+            r"как\s+(тебя|сириус\w*|бота)?\s*(подключ|добав|настро|запуст|перенес|перевез)",
+            r"(тебя|сириус\w*|бота)\s+(нужно|надо|можно)?\s*(подключ|добав)\w*\s*(к\s+чат|в\s+чат|в\s+групп|к\s+доск|к\s+зум|к\s+zoom|к\s+vps|на\s+vps|на\s+сервер)",
+            r"(подключ\w*|добав\w*)\s+(к\s+чат|в\s+чат|в\s+групп|доск\w*|трекер|zoom|зум|fireflies|deepgram)",
+            r"(перенес\w*|перевез\w*)\s+.*(vps|впс|сервер)",
+            r"(какие|что\s+за)\s+команд",
+            r"что\s+(у\s+тебя\s+)?(уже\s+)?подключен",
+            r"(дальнейш\w*|следующ\w*)\s+шаг\w*.*(настройк|запуск|подключ|старт|работ)",
+            r"как\s+работа\w*\s+пульт|зачем\s+нуж\w*\s+signals",
+        )
+        return any(re.search(p, low) for p in patterns)
+
+    def _owner_self_status(self) -> str:
+        """Живой паспорт состояния Сириуса и инструкция подключения для ответов владельцу."""
+        import sys as _sys
+        chats = self.store.list_chats()
+        h = self.store.health_summary(24)
+        env_label = "локально на компьютере владельца" if _sys.platform in ("darwin", "win32") else "на сервере (VPS 24/7)"
+        if not chats:
+            chats_line = (
+                "Подключённых рабочих чатов: 0 (главный шаг для старта — добавить меня участником "
+                "в рабочий чат команды или в тестовую группу!)"
+            )
+        else:
+            names_list = ", ".join(f"«{c.get('title') or c.get('chat_id')}»" for c in chats[:10])
+            chats_line = f"Подключённых рабочих чатов: {len(chats)} ({names_list})"
+
+        board_line = (
+            f"подключён ({self.cfg.board_provider})"
+            if (self.board and self.board.is_configured())
+            else "не подключён (опционально: YouGile, Kaiten, Jira, Trello или любой трекер по API)"
+        )
+        voice_line = "подключён (Deepgram — расшифровываю войсы и кружочки)" if self.cfg.voice_ready else "не подключён (Deepgram даёт $200 бонуса, подключается за 2 мин)"
+        calls_line = (
+            f"Zoom: {'да' if self.cfg.zoom_ready else 'нет'}, Fireflies: {'да' if self.cfg.fireflies_ready else 'нет'}"
+        )
+        return (
+            f"- {chats_line}\n"
+            f"- Мозг (DeepSeek): {'подключён' if self.llm.available else 'не подключён'}\n"
+            f"- Голос (Deepgram): {voice_line}\n"
+            f"- Трекер задач: {board_line}\n"
+            f"- Созвоны: {calls_line}\n"
+            f"- База знаний (Obsidian): готова ({h['wiki_nodes']} узлов, {h['wiki_edges']} связей)\n"
+            f"- Среда запуска: {env_label}\n\n"
+            "КАК ПОДКЛЮЧАТЬСЯ И НАСТРАИВАТЬСЯ:\n"
+            "1. Подключить рабочий или тестовый чат Telegram: просто добавь меня в группу через «Добавить участников». "
+            "Важно: в @BotFather должен быть выключен Group Privacy (Bot Settings → Group Privacy → Turn off) "
+            "либо выдай мне права админа, иначе Telegram не отдаёт переписку группы. "
+            "Сразу после добавления я сам пришлю сюда в личку кнопки: «Сделать главным чатом команды» или "
+            "«Проектный чат» (в режиме «Тихий сбор памяти» или «Активный разбор дел» с кураторами).\n"
+            "2. Настроить режимы без стресса для команды: команда /signals открывает пульт — каждую функцию можно "
+            "сначала обкатать в режиме «Только мне», а потом включить всем.\n"
+            "3. Добавить трекер задач, голос Deepgram, Zoom, Fireflies или переехать на VPS 24/7: "
+            "просто напиши в чате агента (Codex / Claude Code / Antigravity) «подключи мне YouGile / Zoom» "
+            "или «перенеси Сириуса на VPS» — агент проведёт за руку.\n"
+            "4. Основные команды (также доступны по «/» и кнопке Меню): /signals, /help, /health, /chats, "
+            "/summary, /report, /ingest, /lint, /people, /calls."
+        )
+
     def _is_chat_status_question(self, question: str) -> bool:
         low = (question or "").casefold()
         if re.search(
@@ -324,7 +426,13 @@ class Brain:
                 "GROUP BY c.chat_id ORDER BY msg_cnt DESC"
             ).fetchall()
         if not rows:
-            return ""
+            return (
+                "[Справка о подключённых чатах Сириуса — актуальное состояние базы]\n"
+                "Подключённых групповых чатов сейчас: 0. Бот ещё не добавлен ни в один рабочий чат.\n"
+                "Чтобы подключить: добавь меня участником в нужную группу Telegram (при выключенном Group Privacy "
+                "в @BotFather или с правами админа) — я сам пришлю в личку кнопки «Сделать главным чатом команды» "
+                "или «Проектный чат»."
+            )
         lines = ["[Справка о подключённых чатах Сириуса — актуальное состояние базы]"]
         from . import projects as projects_mod
         by_chat = {p["chat_id"]: p for p in projects_mod.list_projects(self.store) if p.get("chat_id")}
