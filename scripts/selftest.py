@@ -588,6 +588,54 @@ def run_tests() -> int:
 
         _aio.run(_test_project_wiki())
 
+        # 16. Умный утренний догон вики и фильтрация закрытых проектных чатов (v0.57.1)
+        import ast as _ast
+        main_src = (Path(__file__).resolve().parents[1] / "bot" / "main.py").read_text(encoding="utf-8")
+        tree_m = _ast.parse(main_src)
+        ns_m = {"datetime": datetime, "timedelta": _td}
+        for fn_name in ("_open_ingest_chats", "_wiki_catchup_decision"):
+            node_fn = next(n for n in tree_m.body if isinstance(n, _ast.FunctionDef) and n.name == fn_name)
+            exec(compile(_ast.Module(body=[node_fn], type_ignores=[]), "bot/main.py", "exec"), ns_m)
+
+        st_c = store_mod.Store(Path(tmp) / "catchup_pub.sqlite3")
+        tz_c = _ZI("Europe/Moscow")
+        from sirius.config import Config as _CfgC
+        cfg_c = _CfgC(tg_bot_token="test", owner_chat_id=9001, team_chat_id=-1000)
+        st_c.register_chat(-1000, "Команда", "active")
+        st_c.register_chat(-2001, "Закрытый проект", "active")
+        _proj.register_project(st_c, -2001, "Закрытый проект", code="closed_p", mode=_proj.ACTIVE)
+
+        open_chats = ns_m["_open_ingest_chats"](st_c, cfg_c)
+        check([c["chat_id"] for c in open_chats] == [-1000],
+              "wiki_catchup(public): закрытые проектные чаты исключены из общего разбора дня")
+
+        # 1) Тихий день (писали только в закрытом проектном чате) -> пропуск
+        st_c.save_message(-2001, 1, 10, "А", "a", "Проектное 1", ts=datetime(2026, 12, 4, 12, 0, tzinfo=tz_c).isoformat())
+        st_c.save_message(-2001, 2, 10, "А", "a", "Проектное 2", ts=datetime(2026, 12, 4, 13, 0, tzinfo=tz_c).isoformat())
+        check(st_c.wiki_ingest_done("2026-12-04") is False, "wiki_catchup(public): wiki_ingest_done=False до события")
+        check(ns_m["_wiki_catchup_decision"](st_c, cfg_c, "2026-12-04", tz_c)[0] is None,
+              "wiki_catchup(public): тихий день в открытых чатах пропускается")
+
+        # 2) Вчерашний разбор не завершился, днём в открытом чате писали -> missed
+        st_c.save_message(-1000, 10, 11, "Б", "b", "Дневное 1", ts=datetime(2026, 12, 4, 11, 0, tzinfo=tz_c).isoformat())
+        st_c.save_message(-1000, 11, 11, "Б", "b", "Дневное 2", ts=datetime(2026, 12, 4, 15, 0, tzinfo=tz_c).isoformat())
+        check(ns_m["_wiki_catchup_decision"](st_c, cfg_c, "2026-12-04", tz_c) == ("missed", 2),
+              "wiki_catchup(public): сорвавшийся вчерашний разбор помечается как missed")
+
+        # 3) Разбор прошёл, после 19:00 тихо -> None
+        st_c.log_event("wiki_ingest", "2026-12-04", True, detail="written=1")
+        check(st_c.wiki_ingest_done("2026-12-04") is True, "wiki_catchup(public): wiki_ingest_done=True после события")
+        check(ns_m["_wiki_catchup_decision"](st_c, cfg_c, "2026-12-04", tz_c)[0] is None,
+              "wiki_catchup(public): после успешного разбора и тихого вечера пропуск")
+
+        # 4) Разбор прошёл, но после 19:00 писали -> late
+        st_c.save_message(-1000, 20, 11, "Б", "b", "Позднее 1", ts=datetime(2026, 12, 4, 20, 10, tzinfo=tz_c).isoformat())
+        st_c.save_message(-1000, 21, 11, "Б", "b", "Позднее 2", ts=datetime(2026, 12, 4, 21, 5, tzinfo=tz_c).isoformat())
+        check(ns_m["_wiki_catchup_decision"](st_c, cfg_c, "2026-12-04", tz_c) == ("late", 2),
+              "wiki_catchup(public): после успешного разбора и поздних реплик добирается вечер")
+        check("id=\"wiki_catchup\"" in main_src, "wiki_catchup(public): задача wiki_catchup зарегистрирована в планировщике")
+        st_c.close()
+
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1
 

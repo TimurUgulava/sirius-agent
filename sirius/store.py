@@ -772,6 +772,18 @@ class Store:
             )
             self.db.commit()
 
+    def wiki_ingest_done(self, day_iso: str) -> bool:
+        """Завершился ли успешно разбор дня `day_iso` (`YYYY-MM-DD`) в общую вики."""
+        subj = day_iso.isoformat() if hasattr(day_iso, "isoformat") else str(day_iso or "").strip()
+        if not subj:
+            return False
+        with self._lock:
+            row = self.db.execute(
+                "SELECT 1 FROM events WHERE kind = 'wiki_ingest' AND subject = ? AND ok = 1 LIMIT 1",
+                (subj,),
+            ).fetchone()
+            return row is not None
+
     def log_outbox(self, chat_id: int, feature: str, mode: str, kind: str,
                    length: int, ok: bool, msg_id: int | None, reason: str | None = None) -> None:
         if self.readonly:

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import html
 import json
 import logging
@@ -1328,14 +1328,74 @@ async def send_evening_summary(target_chat_id: int | None = None) -> None:
     await rt.out.to("evening_post").deliver_markdown(chat_id, "\n".join(parts))
 
 
+def _open_ingest_chats(store, cfg) -> list[dict]:
+    """Открытые рабочие чаты для общего разбора дня (без закрытых проектных чатов)."""
+    from sirius import projects as projects_mod
+
+    chats = list(store.active_chats())
+    if cfg.team_chat_id and all(c["chat_id"] != cfg.team_chat_id for c in chats):
+        chats.append({"chat_id": cfg.team_chat_id, "title": cfg.profile.team_name})
+    out: list[dict] = []
+    for ch in chats:
+        cid = int(ch["chat_id"])
+        if cid >= 0:
+            continue
+        if cid != cfg.team_chat_id and projects_mod.profile_by_chat(store, cid) is not None:
+            continue
+        out.append(ch)
+    return out
+
+
+def _wiki_catchup_decision(store, cfg, day_iso: str, tz, *,
+                           min_messages: int = 2, after_hour: int = 19) -> tuple[str | None, int]:
+    """Определить, нужен ли утренний догон за `day_iso`:
+    - `('missed', total)` — вчерашний разбор не завершился, а в открытых чатах накопились сообщения;
+    - `('late', late)` — разбор прошёл, но после 19:00 ещё писали;
+    - `(None, 0)` — догонять нечего.
+    """
+    chats = _open_ingest_chats(store, cfg)
+    if not chats:
+        return None, 0
+
+    def _human_msgs(chat_id: int) -> list[dict]:
+        return [
+            m for m in store.day_messages(day_iso, [chat_id])
+            if m.get("kind") != "bot"
+            and (m.get("user") or "").strip().casefold() != "сириус"
+            and (m.get("text") or "").strip()
+        ]
+
+    if not store.wiki_ingest_done(day_iso):
+        total, peak = 0, 0
+        for ch in chats:
+            cnt = len(_human_msgs(int(ch["chat_id"])))
+            total += cnt
+            if cnt > peak:
+                peak = cnt
+        if peak >= min_messages:
+            return "missed", total
+        return None, total
+
+    late = 0
+    for ch in chats:
+        for m in _human_msgs(int(ch["chat_id"])):
+            try:
+                when = datetime.fromisoformat(m["ts"]).astimezone(tz)
+            except (TypeError, ValueError):
+                continue
+            if when.hour >= after_hour:
+                late += 1
+    if late >= min_messages:
+        return "late", late
+    return None, late
+
+
 async def run_wiki_ingest(day_iso: str | None = None) -> int:
     assert rt is not None
     if rt.modes.get("wiki_fill") == modes_mod.OFF or not rt.llm.available:
         return 0
     target_day = day_iso or datetime.now(rt.tz).date().isoformat()
-    chats = rt.store.active_chats()
-    if rt.cfg.team_chat_id and all(c["chat_id"] != rt.cfg.team_chat_id for c in chats):
-        chats.append({"chat_id": rt.cfg.team_chat_id, "title": rt.cfg.profile.team_name})
+    chats = _open_ingest_chats(rt.store, rt.cfg)
 
     written = 0
     persona_str = prompts.build_persona(rt.cfg.profile, is_owner=True)
@@ -1500,6 +1560,27 @@ async def run_project_digest_job(slot: str) -> None:
         log.exception("Ошибка расписания активных проектов (%s)", slot)
 
 
+async def run_wiki_catchup_job() -> None:
+    """Утренний догон разбора дня в вики (09:40): страхует сорвавшийся вчерашний разбор и поздний вечер."""
+    if rt is None or rt.modes.get("wiki_fill") == modes_mod.OFF or not rt.llm.available:
+        return
+    day_iso = (datetime.now(rt.tz) - timedelta(days=1)).date().isoformat()
+    reason, count = _wiki_catchup_decision(rt.store, rt.cfg, day_iso, rt.tz)
+    if reason is None:
+        log.info("Утренний догон вики за %s: догонять нечего (%d), пропускаю", day_iso, count)
+        return
+    log.info("Утренний догон вики за %s (%s, %d сообщений)", day_iso, reason, count)
+    written = await run_wiki_ingest(day_iso)
+    if rt.cfg.paired_owner and (reason == "missed" or written > 0):
+        prefix = (
+            f"🌅 Вчерашний разбор дня ({day_iso}) не завершился — добрал весь день."
+            if reason == "missed"
+            else f"🌙 Догнал вчерашний вечер ({day_iso})."
+        )
+        tail = f"Обновлено страниц в вики: {written}." if written else "Новых записей для вики не нашлось."
+        await rt.out.to("wiki_fill").deliver_markdown(rt.cfg.owner_chat_id, f"{prefix} {tail}")
+
+
 async def run_project_wiki_job() -> None:
     if rt is None:
         return
@@ -1533,7 +1614,10 @@ def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     sched.add_job(run_project_digest_job, CronTrigger(day_of_week="mon-fri", hour=9, minute=30, timezone=runtime.tz), args=["morning"], id="project_digest_morning")
     sched.add_job(run_project_digest_job, CronTrigger(day_of_week="mon-fri", hour=11, minute=0, timezone=runtime.tz), args=["escalate"], id="project_digest_escalate")
     sched.add_job(send_evening_summary, CronTrigger(day_of_week="mon-fri", hour=eh, minute=em, timezone=runtime.tz), id="evening_post")
-    sched.add_job(run_wiki_ingest, CronTrigger(hour=wh, minute=wm, timezone=runtime.tz), id="wiki_ingest")
+    sched.add_job(run_wiki_ingest, CronTrigger(hour=wh, minute=wm, timezone=runtime.tz),
+                  id="wiki_ingest", misfire_grace_time=3600, coalesce=True, max_instances=1)
+    sched.add_job(run_wiki_catchup_job, CronTrigger(hour=9, minute=40, timezone=runtime.tz),
+                  id="wiki_catchup", misfire_grace_time=3600, coalesce=True, max_instances=1)
     sched.add_job(run_project_wiki_job, CronTrigger(hour=19, minute=15, timezone=runtime.tz),
                   id="project_wiki_daily", max_instances=1, coalesce=True)
     sched.add_job(refresh_board_cache_job, IntervalTrigger(minutes=10), id="board_live")
