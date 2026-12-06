@@ -497,6 +497,18 @@ async def cmd_ingest(message: Message):
     if not rt.access.is_owner(message.from_user):
         return
     parts = (message.text or "").split()
+    arg = parts[1].strip().casefold() if len(parts) > 1 else ""
+    if arg in ("projects", "project", "проекты", "закрытые"):
+        from sirius import project_wiki
+        note = await rt.out.to("wiki_fill").reply(message, "🔒 Обновляю закрытые вики проектов…")
+        now = datetime.now(rt.tz)
+        res = await project_wiki.tick_all(rt.store, rt.wiki, rt.tz, llm=rt.llm, now=now)
+        report = project_wiki.format_daily_report(res, now.date(), include_unchanged=True)
+        if note:
+            await rt.out.to("wiki_fill").edit(note, report, parse_mode="HTML")
+        else:
+            await rt.out.to("wiki_fill").reply(message, report, parse_mode="HTML")
+        return
     day_iso = parts[1] if len(parts) > 1 and re.match(r"^\d{4}-\d{2}-\d{2}$", parts[1]) else datetime.now(rt.tz).date().isoformat()
     note = await rt.out.to("wiki_fill").reply(message, f"📚 Разбираю переписку за {day_iso} в вики…")
     count = await run_wiki_ingest(day_iso)
@@ -800,7 +812,11 @@ async def on_project_mode_button(cb: CallbackQuery):
         async def _bootstrap_project():
             if rt.llm.available:
                 await project_live.sync_project_items(rt.store, rt.llm, prof, rt.tz)
-            await pw_mod.compile_project(rt.store, rt.wiki, prof, llm=rt.llm, tz=rt.tz)
+            res = await pw_mod.compile_project(rt.store, rt.wiki, prof, llm=rt.llm, tz=rt.tz)
+            if rt.cfg.paired_owner:
+                report = pw_mod.format_bootstrap_report(res, datetime.now(rt.tz).date())
+                if report:
+                    await rt.out.to("wiki_fill").send(rt.cfg.owner_chat_id, report, parse_mode="HTML")
 
         asyncio.create_task(_bootstrap_project())
     else:
@@ -1585,10 +1601,15 @@ async def run_project_wiki_job() -> None:
     if rt is None:
         return
     from sirius import project_wiki
+    now = datetime.now(rt.tz)
     try:
-        res = await project_wiki.tick_all(rt.store, rt.wiki, rt.tz, llm=rt.llm)
+        res = await project_wiki.tick_all(rt.store, rt.wiki, rt.tz, llm=rt.llm, now=now)
         if res.get("changed"):
             log.info("Обновлены закрытые мини-вики проектов: %d файлов", len(res["changed"]))
+        if rt.cfg.paired_owner:
+            report = project_wiki.format_daily_report(res, now.date(), include_unchanged=False)
+            if report:
+                await rt.out.to("wiki_fill").send(rt.cfg.owner_chat_id, report, parse_mode="HTML")
     except Exception:
         log.exception("Ошибка вечерней сборки закрытых мини-вики проектов")
 
@@ -1619,7 +1640,7 @@ def setup_scheduler(runtime: Runtime) -> AsyncIOScheduler:
     sched.add_job(run_wiki_catchup_job, CronTrigger(hour=9, minute=40, timezone=runtime.tz),
                   id="wiki_catchup", misfire_grace_time=3600, coalesce=True, max_instances=1)
     sched.add_job(run_project_wiki_job, CronTrigger(hour=19, minute=15, timezone=runtime.tz),
-                  id="project_wiki_daily", max_instances=1, coalesce=True)
+                  id="project_wiki_daily", misfire_grace_time=3600, max_instances=1, coalesce=True)
     sched.add_job(refresh_board_cache_job, IntervalTrigger(minutes=10), id="board_live")
     sched.add_job(poll_fireflies_job, IntervalTrigger(minutes=5), id="fireflies_poll")
     sched.add_job(run_reminders_job, CronTrigger(minute="*", timezone=runtime.tz),

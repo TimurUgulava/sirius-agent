@@ -636,6 +636,46 @@ def run_tests() -> int:
         check("id=\"wiki_catchup\"" in main_src, "wiki_catchup(public): задача wiki_catchup зарегистрирована в планировщике")
         st_c.close()
 
+        # 17. HTML-отчёты закрытых мини-вики проектов и /ingest projects (v0.58.0)
+        from sirius import project_wiki as _pw2
+        quiet_pub = {
+            "status": "unchanged",
+            "changed": [],
+            "projects": [{"code": "alpha", "title": "Альфа", "folder": "проекты/alpha", "status": "unchanged", "changed": []}],
+        }
+        check(_pw2.format_daily_report(quiet_pub, "2026-12-06", include_unchanged=False) == "",
+              "project_wiki_report(public): в тихий день отчёт пустой")
+        manual_pub = _pw2.format_daily_report(quiet_pub, "2026-12-06", include_unchanged=True)
+        check("Изменений нет" in manual_pub and "Альфа" in manual_pub,
+              "project_wiki_report(public): при ручном запуске сообщает, что всё актуально")
+        active_pub = {
+            "status": "updated",
+            "changed": ["проекты/alpha/решения-и-история.md"],
+            "projects": [
+                {
+                    "code": "alpha", "title": "Альфа", "folder": "проекты/alpha",
+                    "status": "updated", "created": True,
+                    "changed": ["проекты/alpha/решения-и-история.md", "проекты/alpha/index.md"],
+                    "labels": ["карточка и роли", "решения и история"],
+                },
+                {"code": "beta", "title": "Бета", "status": "error: RuntimeError", "error": "сбой", "changed": []},
+            ],
+        }
+        rep_pub = _pw2.format_daily_report(active_pub, "2026-12-06")
+        check("<b>🔒 Вики проектов · 06.12.2026</b>" in rep_pub
+              and "🆕 <b>Альфа</b> · <code>проекты/alpha</code>" in rep_pub
+              and "↳ решения и история" in rep_pub
+              and "index.md" not in rep_pub
+              and "<b>⚠️ Нужна проверка</b>" in rep_pub and "Бета" in rep_pub,
+              "project_wiki_report(public): удобный HTML-формат с проектами и ошибками")
+        boot_pub = _pw2.format_bootstrap_report(active_pub["projects"][0], "2026-12-06")
+        check("<b>🔒 Создана закрытая вики проекта</b>" in boot_pub and "Альфа" in boot_pub,
+              "project_wiki_report(public): квитанция первичной сборки проекта")
+        check('id="project_wiki_daily", misfire_grace_time=3600' in main_src,
+              "project_wiki_report(public): misfire_grace_time=3600 у project_wiki_daily")
+        check('"projects", "project", "проекты", "закрытые"' in main_src,
+              "project_wiki_report(public): поддержан /ingest projects")
+
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1
 

@@ -18,12 +18,13 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import logging
 import re
 import subprocess
 import tempfile
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit
 from zoneinfo import ZoneInfo
@@ -786,6 +787,7 @@ async def compile_project(store, wiki_mgr, prof: dict, *, llm=None, tz=None,
         _render_index_page(_read_existing(f"{folder}/{INDEX}"), root=root, folder=folder, title=title),
     )
     old_log = _read_existing(f"{folder}/{JOURNAL}")
+    created = old_log is None
     if old_log is None or changed_names:
         summary_line = (
             "блок создан · " + ", ".join(changed_names)
@@ -799,10 +801,26 @@ async def compile_project(store, wiki_mgr, prof: dict, *, llm=None, tz=None,
         )
 
     if not changed_rels:
-        return {"code": code, "folder": folder, "status": "unchanged", "changed": []}
+        return {
+            "code": code,
+            "title": title,
+            "folder": folder,
+            "status": "unchanged",
+            "changed": [],
+            "labels": [],
+            "created": False,
+        }
     if commit:
         await asyncio.to_thread(_git_commit_paths, root, changed_rels, f"Вики проекта {code}: {today}")
-    return {"code": code, "folder": folder, "status": "updated", "changed": changed_rels}
+    return {
+        "code": code,
+        "title": title,
+        "folder": folder,
+        "status": "updated",
+        "changed": changed_rels,
+        "labels": changed_names,
+        "created": created,
+    }
 
 
 async def tick_all(store, wiki_mgr, tz, *, llm=None, now: datetime | None = None,
@@ -823,7 +841,14 @@ async def tick_all(store, wiki_mgr, tz, *, llm=None, now: datetime | None = None
             all_changed.extend(res.get("changed") or [])
         except Exception as e:
             log.exception("project_wiki: ошибка проекта %s", prof.get("code"))
-            results.append({"code": prof.get("code"), "status": f"error: {e}", "changed": []})
+            results.append({
+                "code": prof.get("code"),
+                "title": projects_mod.display_title(prof),
+                "status": f"error: {type(e).__name__}",
+                "error": f"{type(e).__name__}: {str(e)[:120]}",
+                "changed": [],
+                "labels": [],
+            })
     if not all_changed:
         return {"status": "unchanged", "projects": results, "changed": []}
     if commit:
@@ -833,6 +858,100 @@ async def tick_all(store, wiki_mgr, tz, *, llm=None, now: datetime | None = None
             f"Вики проектов ({codes}): {local_now.date().isoformat()}",
         )
     return {"status": "updated", "projects": results, "changed": all_changed}
+
+
+def _fmt_day_ru(day: date | datetime | str) -> str:
+    if isinstance(day, (date, datetime)):
+        return day.strftime("%d.%m.%Y")
+    raw = str(day or "").strip()[:10]
+    m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", raw)
+    return f"{m.group(3)}.{m.group(2)}.{m.group(1)}" if m else raw
+
+
+def _labels_from_changed(changed: list[str] | None) -> list[str]:
+    mapping = {
+        CARD: "карточка и роли",
+        ITEMS: "дела проекта",
+        DECISIONS: "решения и история",
+    }
+    out: list[str] = []
+    for rel in changed or ():
+        name = Path(str(rel)).name
+        if name in (INDEX, JOURNAL):
+            continue
+        lbl = mapping.get(name) or Path(name).stem
+        if lbl not in out:
+            out.append(lbl)
+    return out
+
+
+def format_daily_report(
+    res: dict | None,
+    day: date | datetime | str,
+    *,
+    include_unchanged: bool = False,
+    heading: str | None = None,
+) -> str:
+    """Собрать читаемый HTML-отчёт для лички владельца по закрытым мини-вики проектов.
+
+    В тихие дни без изменений и ошибок при `include_unchanged=False` возвращает пустую строку.
+    """
+    data = res or {}
+    projects = list(data.get("projects") or [])
+    updated_blocks: list[str] = []
+    issue_lines: list[str] = []
+    checked_titles: list[str] = []
+
+    for item in projects:
+        title = str(item.get("title") or item.get("code") or "Проект").strip()
+        if title and title not in checked_titles:
+            checked_titles.append(title)
+        err = str(item.get("error") or "").strip()
+        status = str(item.get("status") or "")
+        if err or status.startswith("error:"):
+            reason = err or status.removeprefix("error:").strip() or "ошибка сборки"
+            issue_lines.append(f"  ↳ <b>{html.escape(title)}</b> — {html.escape(reason[:160])}")
+            continue
+        changed = item.get("changed") or []
+        if changed:
+            labels = list(item.get("labels") or []) or _labels_from_changed(changed)
+            icon = "🆕" if item.get("created") else "📌"
+            folder = str(item.get("folder") or "")
+            head = f"{icon} <b>{html.escape(title)}</b>" + (f" · <code>{html.escape(folder)}</code>" if folder else "")
+            rows = [lbl for lbl in labels if lbl] or ["служебные файлы каталога"]
+            updated_blocks.append("\n".join([head, *(f"  ↳ {html.escape(lbl)}" for lbl in rows)]))
+
+    if not updated_blocks and not issue_lines:
+        if not include_unchanged:
+            return ""
+        title_line = heading or f"<b>🔒 Вики проектов · {html.escape(_fmt_day_ru(day))}</b>"
+        if checked_titles:
+            names_str = html.escape(", ".join(checked_titles))
+            return f"{title_line}\n\nИзменений нет — все закрытые вики уже актуальны ({names_str})."
+        return f"{title_line}\n\nАктивных закрытых вики проектов пока нет."
+
+    sections: list[str] = [heading or f"<b>🔒 Вики проектов · {html.escape(_fmt_day_ru(day))}</b>"]
+    sections.extend(updated_blocks)
+    if issue_lines:
+        sections.append("<b>⚠️ Нужна проверка</b>\n" + "\n".join(issue_lines))
+    if updated_blocks:
+        tail = "Остальные изменения сохранены в вики." if issue_lines else "Изменения сохранены в вики."
+        sections.append(f"✅ {tail}")
+    return "\n\n".join(sections)
+
+
+def format_bootstrap_report(res: dict | None, day: date | datetime | str) -> str:
+    """Короткая HTML-квитанция владельцу после первичной сборки закрытой вики нового проекта."""
+    item = res or {}
+    if not item or (not item.get("changed") and not item.get("error")):
+        return ""
+    wrapped = {"status": item.get("status", "updated"), "changed": item.get("changed") or [], "projects": [item]}
+    heading = (
+        "<b>🔒 Создана закрытая вики проекта</b>"
+        if item.get("created")
+        else "<b>🔒 Обновлена закрытая вики проекта</b>"
+    )
+    return format_daily_report(wrapped, day, include_unchanged=False, heading=heading)
 
 
 def read_project_wiki_for_qa(wiki_mgr, *, code: str, question: str,
