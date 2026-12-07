@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import secrets
+import time
 
 from . import llm as llm_mod, modes as modes_mod, names, project_items as pi, projects as projects_mod
 
@@ -40,6 +41,9 @@ FEEDBACK_CTX_LIMIT = 10
 FEEDBACK_CTX_BUDGET = 10000
 FOOTER = "Ответьте здесь словами — обновлю разбор"
 _INFLIGHT_REFRESH: set[str] = set()
+_MEMBER_CACHE_TTL = 600.0
+_MEMBER_CACHE: dict[tuple[int, int], tuple[bool, float]] = {}
+_MEMBER_STATUSES = ("creator", "administrator", "member", "restricted")
 
 _WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 _MONTHS_GEN = {
@@ -54,8 +58,8 @@ _PURE_QUESTION_RE = re.compile(
 )
 _ACTION_HINT_RE = re.compile(
     r"\b(?:готов\w*|сделал\w*|закрыл\w*|закрыв\w*|согласовал\w*|отменил\w*|перенес\w*|"
-    r"сдвинул\w*|отправил\w*|жд[её]м|жду|напомнил\w*|запросил\w*|в работе|не актуально|"
-    r"запиши|добавь|закрой|сними|убери|срок|вед[её]т|дедлайн|"
+    r"сдвинул\w*|отправил\w*|жд[её]м|жду|напомнил\w*|напомина\w*|запросил\w*|в работе|не актуально|"
+    r"запиши|добавь|закрой|сними|убери|срок|вед[её]т|дедлайн|тегай|пауз\w*|отлож\w*|верн[её]мся|"
     r"задач\w*|статус\w*|уточнил\w*|уточню|проверил\w*|сходит\w*|раскида\w*|запустил\w*|"
     r"прислал\w*|передал\w*|взял\w*|беру|на мне)\b",
     re.I,
@@ -83,7 +87,7 @@ _SYNC_PROMPT = """Ты ассистент проектного менеджме�
 Кураторы проекта: {curators}.
 Участники проекта (команда и допущенные): {people}.
 
-{roles_block}ТЕКУЩИЕ ОТКРЫТЫЕ ДЕЛА В РЕЕСТРЕ:
+{roles_block}{reminders_block}ТЕКУЩИЕ ОТКРЫТЫЕ ДЕЛА В РЕЕСТРЕ:
 {open_items}
 
 {messages}
@@ -106,6 +110,7 @@ _SYNC_PROMPT = """Ты ассистент проектного менеджме�
       "owner": "новое имя или null",
       "due": "YYYY-MM-DD или null",
       "waiting_for": "клиент | подрядчик | none (снять ожидание) | null (не менялось)",
+      "snooze_until": "YYYY-MM-DD (отложить напоминания по делу в разборе до этой даты) | none (снять паузу) | null (не менялось)",
       "note": "короткий новый факт прогресса (до 150 символов) или null",
       "msg_id": 124
     }}
@@ -122,11 +127,12 @@ _SYNC_PROMPT = """Ты ассистент проектного менеджме�
 ПРАВИЛА:
 1. Создавай дело (`create`) только для явных незакрытых задач, договорённостей, дедлайнов или ожиданий клиента/подрядчика.
 2. НЕ создавай дело для уже завершённых/согласованных этапов (например: «сходится», «проверила, всё верно» — если такое дело уже открыто, ОБЯЗАТЕЛЬНО закрой его через `close`, а не просто добавляй заметку).
-3. НЕ создавай дела из болтовни, приветствий, благодарностей, просьб к боту поставить/отменить напоминание и обсуждения настроек бота. НО если участник обращается к боту и сообщает статус, сдвиг, ожидание или уточнение по делу — ОБЯЗАТЕЛЬНО обнови соответствующее дело через `update` (или `close`/`create`).
+3. НЕ создавай дела из болтовни, приветствий, благодарностей, просьб к боту поставить/отменить напоминание и обсуждения настроек бота. Если в открытых делах висит «настроить/поставить напоминание ...», а в блоке «АКТИВНЫЕ НАПОМИНАНИЯ В ЭТОМ ЧАТЕ» такой будильник уже стоит — ОБЯЗАТЕЛЬНО закрой это дело через `close`. НО если участник сообщает статус, сдвиг, паузу или уточнение по делу — ОБЯЗАТЕЛЬНО обнови соответствующее дело через `update` (или `close`/`create`).
 4. НЕ дублируй открытые дела — если в чате уточнили формулировку, статус или ожидание по уже открытой теме, используй `update` (включая `title`, если название устарело по смыслу), а НЕ создавай дубль через `create`.
 5. ХРОНОЛОГИЯ И ВРЕМЯ: более позднее уточнение главнее; НИКОГДА не превращай будущее время («раскидаю», «отправлю», «посмотрит») в прошедшее («раскидал», «отправила», «посмотрела»); НЕ предлагай `update`, если суть уже записана в деле.
 6. РОЛИ И АТРИБУЦИЯ: используй имя того, кто реально делает задачу или ведёт общение с клиентом (опирайся на «РОЛИ В ПРОЕКТЕ», если в живой переписке не договорились иначе). НЕ перевешивай клиентские задачи на куратора или автора поясняющей реплики.
-7. Ставь `waiting_for: "подрядчик"` только для внешних подрядчиков (НЕ для сотрудников команды). Если клиент/подрядчик уже ответил — верни `"waiting_for": "none"`. Если изменений нет — верни {{"create": [], "update": [], "close": []}}."""
+7. Ставь `waiting_for: "подрядчик"` только для внешних подрядчиков (НЕ для сотрудников команды). Если клиент/подрядчик уже ответил — верни `"waiting_for": "none"`.
+8. ПАУЗА ПО ДЕЛУ (`snooze_until`): если просят не дёргать по конкретному делу каждый день и вернуться позже («каждый день не нужно напоминать, напомни в среду») — поставь `"snooze_until": "YYYY-MM-DD"`. Если изменений нет — верни {{"create": [], "update": [], "close": []}}."""
 
 _FEEDBACK_PROMPT = """Участник проекта «{title}» обратился к ассистенту по поводу открытых дел.
 
@@ -135,7 +141,7 @@ _FEEDBACK_PROMPT = """Участник проекта «{title}» обратил
 Автор сообщения: {author}.
 Участники проекта (команда и допущенные): {people}.
 
-{roles_block}{chat_context}ТЕКУЩИЕ ОТКРЫТЫЕ ДЕЛА:
+{roles_block}{reminders_block}{chat_context}ТЕКУЩИЕ ОТКРЫТЫЕ ДЕЛА:
 {open_items}
 
 {replied_block}СООБЩЕНИЕ АВТОРА:
@@ -144,7 +150,7 @@ _FEEDBACK_PROMPT = """Участник проекта «{title}» обратил
 Верни СТРОГО JSON:
 {{
   "update": [
-    {{"id": 1, "title": "новое название или null", "owner": "имя или null", "due": "YYYY-MM-DD или null", "waiting_for": "клиент | подрядчик | none | null", "note": "короткий новый статус или null"}}
+    {{"id": 1, "title": "новое название или null", "owner": "имя или null", "due": "YYYY-MM-DD или null", "waiting_for": "клиент | подрядчик | none | null", "snooze_until": "YYYY-MM-DD | none | null", "note": "короткий новый статус или null"}}
   ],
   "close": [
     {{"id": 2, "reason": "короткая причина закрытия"}}
@@ -156,9 +162,10 @@ _FEEDBACK_PROMPT = """Участник проекта «{title}» обратил
 }}
 
 ПРАВИЛА:
-- Изменяй только дела из списка выше; учитывай контекст чата и роли проекта.
+- Изменяй только дела из списка выше; учитывай контекст чата и роли проекта. Если автор явно просит тегать конкретного человека («тут тегай ...») — смени `owner`.
 - НИКОГДА не превращай будущее время («раскидаю», «посмотрит») в прошедшее («раскидал», «посмотрела»).
 - Если ожидание клиента/подрядчика снято — передай `"waiting_for": "none"`.
+- Если просят не напоминать каждый день по делу и вернуться к нему позже («вернись в среду») — передай `"snooze_until": "YYYY-MM-DD"` (снять паузу — `"none"`).
 - НЕ предлагай `update`, если факт уже записан в деле. Если это просто вопрос или болтовня — верни пустые списки."""
 
 
@@ -359,9 +366,69 @@ def _movement_date(row: dict, tz) -> date:
         return date.fromisoformat(raw[:10])
 
 
-def _format_open_items(open_rows: list[dict], tz=None) -> str:
+def _snooze_key(code: str, item_id: int) -> str:
+    return f"project_live:snooze:{(code or '').strip().casefold()}:{int(item_id)}"
+
+
+def get_item_snooze(store, code: str, item_id: int) -> date | None:
+    return _valid_date(store.kv_get(_snooze_key(code, item_id)))
+
+
+def set_item_snooze(store, code: str, item_id: int, until: date | None) -> None:
+    key = _snooze_key(code, item_id)
+    if until is None:
+        if hasattr(store, "kv_delete"):
+            store.kv_delete(key)
+        else:
+            store.kv_set(key, "")
+    else:
+        store.kv_set(key, until.isoformat())
+
+
+def is_item_snoozed(store, code: str, item_id: int, today: date) -> bool:
+    until = get_item_snooze(store, code, item_id)
+    return until is not None and today < until
+
+
+def _parse_snooze_update(raw) -> date | str | None:
+    if raw is None or not isinstance(raw, str):
+        return None
+    low = raw.strip().casefold()
+    if not low or low == "null":
+        return None
+    if low in ("none", "-", "нет", "снять", "убрать", "clear"):
+        return WAIT_CLEAR
+    return _valid_date(raw)
+
+
+def _format_reminders_block(store, chat_id: int | None, tz) -> str:
+    if not isinstance(chat_id, int) or chat_id >= 0 or not hasattr(store, "list_reminders"):
+        return ""
+    try:
+        rows = store.list_reminders(chat_id=chat_id, status="active")
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    from . import reminders as rem_mod
+    lines = []
+    for r in rows[:15]:
+        sched = rem_mod.format_schedule_ru(r, tz)
+        who = f" ({r['target_name']})" if r.get("target_name") else ""
+        lines.append(f"• #{r['id']} · {sched}{who} — {r.get('text', '')[:120]}")
+    return (
+        "АКТИВНЫЕ НАПОМИНАНИЯ В ЭТОМ ЧАТЕ (уже настроены — НЕ заводи из них дела и ЗАКРЫВАЙ "
+        "открытые дела вида «Настроить напоминание ...», если такой будильник уже стоит):\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
+def _format_open_items(open_rows: list[dict], tz=None, *, store=None, code: str | None = None,
+                       today: date | None = None) -> str:
     if not open_rows:
         return "(нет открытых дел)"
+    ref_day = today or (datetime.now(tz).date() if tz else date.today())
     lines = []
     for r in open_rows:
         parts = [f"#{r['id']} {r['title']}"]
@@ -371,6 +438,10 @@ def _format_open_items(open_rows: list[dict], tz=None) -> str:
             parts.append(f"срок: {r['due']}")
         if r.get("waiting_for"):
             parts.append(f"ждём: {r['waiting_for']}")
+        if store is not None and code:
+            sn = get_item_snooze(store, code, r["id"])
+            if sn and ref_day < sn:
+                parts.append(f"на паузе до: {sn.isoformat()}")
         mv_raw = r.get("last_movement") or r.get("opened_on") or ""
         if mv_raw:
             try:
@@ -546,6 +617,7 @@ async def sync_project_items(store, llm, prof: dict, tz, *,
     open_rows = items.list(code, status="open")
     known_people, by_uid, by_username = _people_index(store, code)
     roles_block = _format_roles_block(store, code)
+    reminders_block = _format_reminders_block(store, chat_id, tz)
 
     msg_by_id: dict[int, dict] = {int(r["msg_id"]): r for r in human_rows}
     if recent_limit > 0 and last_rowid > 0:
@@ -581,7 +653,8 @@ async def sync_project_items(store, llm, prof: dict, tz, *,
         curators=", ".join(prof.get("curators") or ()) or "не назначены",
         people=", ".join(known_people[:30]) or "не указаны",
         roles_block=roles_block,
-        open_items=_format_open_items(open_rows, tz),
+        reminders_block=reminders_block,
+        open_items=_format_open_items(open_rows, tz, store=store, code=code, today=local_now.date()),
         messages=messages_block,
     )
     try:
@@ -619,6 +692,7 @@ async def sync_project_items(store, llm, prof: dict, tz, *,
         if isinstance(iid, int) and iid in open_by_id:
             reason = str(entry.get("reason") or "Завершено по переписке").strip()[:160]
             items.close(code, iid, reason=reason, movement_ts=_mv_ts(entry.get("msg_id")))
+            set_item_snooze(store, code, iid, None)
             open_by_id.pop(iid, None)
             closed += 1
 
@@ -646,11 +720,23 @@ async def sync_project_items(store, llm, prof: dict, tz, *,
             prev = (row.get("details") or "").strip()
             if note not in prev:
                 kwargs["details"] = (prev + "\n" + note).strip() if prev else note
+        sn = _parse_snooze_update(entry.get("snooze_until"))
+        sn_changed = False
+        if sn == WAIT_CLEAR and get_item_snooze(store, code, iid) is not None:
+            set_item_snooze(store, code, iid, None)
+            sn_changed = True
+        elif isinstance(sn, date) and sn != get_item_snooze(store, code, iid):
+            set_item_snooze(store, code, iid, sn)
+            sn_changed = True
         if kwargs:
             res = items.update(code, iid, movement_ts=_mv_ts(entry.get("msg_id")), **kwargs)
             if res:
                 open_by_id[iid] = res
                 updated += 1
+            elif sn_changed:
+                updated += 1
+        elif sn_changed:
+            updated += 1
 
     current_open = list(open_by_id.values())
     for entry in data.get("create") or ():
@@ -690,7 +776,77 @@ async def sync_project_items(store, llm, prof: dict, tz, *,
     return {"created": created, "updated": updated, "closed": closed}
 
 
-def render_morning_markdown(store, prof: dict, today: date, tz) -> tuple[str | None, list[list[int]]]:
+async def _detect_absent_members(
+    store,
+    prof: dict,
+    open_rows: list[dict],
+    *,
+    out=None,
+    bot=None,
+    is_member_fn=None,
+) -> set[str]:
+    chat_id = prof.get("chat_id")
+    if not isinstance(chat_id, int) or chat_id >= 0 or not open_rows:
+        return set()
+    if bot is None and out is not None:
+        bot = (
+            getattr(out, "bot", None)
+            or getattr(getattr(out, "_out", None), "bot", None)
+            or getattr(getattr(out, "out", None), "bot", None)
+        )
+    if is_member_fn is None and (bot is None or not hasattr(bot, "get_chat_member")):
+        return set()
+
+    candidates: dict[str, int] = {}
+    for item in open_rows:
+        raw_person = item.get("owner")
+        if not raw_person:
+            continue
+        person = names.canon(raw_person)
+        if not person or person in candidates:
+            continue
+        rec = _find_person(store, person)
+        uid = (rec or {}).get("user_id")
+        if isinstance(uid, int) and uid > 0:
+            candidates[person] = uid
+
+    absent: set[str] = set()
+    now_mono = time.monotonic()
+    for person, uid in candidates.items():
+        res: bool | None = None
+        try:
+            if is_member_fn is not None:
+                res = await is_member_fn(chat_id, uid)
+            else:
+                ckey = (chat_id, uid)
+                hit = _MEMBER_CACHE.get(ckey)
+                if hit and now_mono - hit[1] < _MEMBER_CACHE_TTL:
+                    res = hit[0]
+                else:
+                    try:
+                        m = await bot.get_chat_member(chat_id, uid)
+                        res = m.status in _MEMBER_STATUSES and (
+                            m.status != "restricted" or getattr(m, "is_member", False)
+                        )
+                        _MEMBER_CACHE[ckey] = (res, now_mono)
+                    except Exception as exc:
+                        emsg = str(exc).lower()
+                        if ("user not found" in emsg or "participant_id_invalid" in emsg
+                                or "user_not_participant" in emsg):
+                            res = False
+                            _MEMBER_CACHE[ckey] = (False, now_mono)
+                        else:
+                            res = None
+        except Exception:
+            res = None
+        if res is False:
+            absent.add(person)
+    return absent
+
+
+def render_morning_markdown(
+    store, prof: dict, today: date, tz, *, absent_members: set[str] | None = None,
+) -> tuple[str | None, list[list[int]]]:
     """Собрать лаконичный утренний разбор проекта (группировка по ответственным и срокам)."""
     code = (prof.get("code") or "").strip().casefold()
     open_rows = pi.ProjectItems(store).list(code, status="open")
@@ -698,13 +854,32 @@ def render_morning_markdown(store, prof: dict, today: date, tz) -> tuple[str | N
         return None, []
     curators = prof.get("curators") or []
     fallback_curator = curators[0] if curators else None
+    absent_low = {a.casefold() for a in (absent_members or ())}
 
     groups: dict[str, list[tuple[dict, str]]] = defaultdict(list)
+    snoozed_count = 0
     for item in open_rows[:20]:
+        if is_item_snoozed(store, code, item["id"], today):
+            snoozed_count += 1
+            continue
         raw_person = item.get("owner") or fallback_curator or "Ответственный не указан"
-        contact = _tag_person(store, raw_person)
+        person = names.canon(raw_person)
+        is_absent = person.casefold() in absent_low
+        if is_absent and fallback_curator and fallback_curator != person:
+            contact_name = fallback_curator
+        else:
+            contact_name = person
+        contact = contact_name if (is_absent and contact_name == person) else _tag_person(store, contact_name)
         q = _item_question(item, today, tz)
+        if is_absent:
+            if contact_name != person:
+                q = f"исполнителя ({person}) нет в этом чате — " + q
+            else:
+                q = "(нет в этом чате) " + q
         groups[contact].append((item, q))
+
+    if not groups:
+        return None, []
 
     lines = [f"📌 **{projects_mod.display_title(prof)} · разбор на {today:%d.%m}**", ""]
     pairs: list[list[int]] = []
@@ -714,7 +889,8 @@ def render_morning_markdown(store, prof: dict, today: date, tz) -> tuple[str | N
             lines.append(f"• **{item['title']}** — {q}")
             pairs.append([int(item["id"]), int(item["revision"])])
         lines.append("")
-    lines.append(f"_{FOOTER}_")
+    footer = FOOTER + (f" · на паузе: {snoozed_count}" if snoozed_count > 0 else "")
+    lines.append(f"_{footer}_")
     return "\n".join(lines).strip(), pairs
 
 
@@ -754,7 +930,8 @@ async def notify_curator(store, out, owner_id: int, prof: dict,
 
 
 async def tick_all(store, out, owner_id: int, now: datetime, tz, *,
-                   llm=None, slot_override: str | None = None) -> list[str]:
+                   llm=None, slot_override: str | None = None,
+                   is_member_fn=None) -> list[str]:
     """Пройти по всем активным проектам: 09:30 утренний разбор, 11:00 эскалация."""
     local = now.astimezone(tz)
     today = local.date()
@@ -789,7 +966,9 @@ async def tick_all(store, out, owner_id: int, now: datetime, tz, *,
             key = f"project_live:delivery:{code}:{today_iso}:morning"
             if store.kv_get(key):
                 continue
-            md, pairs = render_morning_markdown(store, prof, today, tz)
+            cur_open = items.list(code, status="open")
+            absent = await _detect_absent_members(store, prof, cur_open, out=out, is_member_fn=is_member_fn)
+            md, pairs = render_morning_markdown(store, prof, today, tz, absent_members=absent)
             if not md or not pairs:
                 continue
             sent = await out.to(FEATURE).deliver_markdown(chat_id, md)
@@ -807,6 +986,8 @@ async def tick_all(store, out, owner_id: int, now: datetime, tz, *,
             stale: list[tuple[str, dict]] = []
             pairs = []
             for r in open_rows:
+                if is_item_snoozed(store, code, r["id"], today):
+                    continue
                 mv = _movement_date(r, tz)
                 if (today - mv).days > STALE_DAYS:
                     continue
@@ -896,7 +1077,7 @@ def _can_edit(store, user_id: int, is_owner: bool, prof: dict) -> bool:
     return False
 
 
-def _read_feedback_context(store, message, bot_id: int) -> tuple[str, list[list[int]]] | None:
+def _read_feedback_context(store, message, bot_id: int, *, reply_only: bool = False) -> tuple[str, list[list[int]]] | None:
     chat = message.chat
     reply = getattr(message, "reply_to_message", None)
     parent = getattr(reply, "from_user", None)
@@ -917,6 +1098,8 @@ def _read_feedback_context(store, message, bot_id: int) -> tuple[str, list[list[
             got = _unpack(store.kv_get(f"project_live:context:{chat.id}:{reply.message_id}"))
             if got:
                 return got
+        if reply_only:
+            return None
         raw_last = store.kv_get(f"project_live:last_dm:{chat.id}")
         if raw_last:
             try:
@@ -933,6 +1116,13 @@ def _read_feedback_context(store, message, bot_id: int) -> tuple[str, list[list[
     if reply and parent and parent.is_bot and parent.id == bot_id:
         return _unpack(store.kv_get(f"project_live:context:{chat.id}:{reply.message_id}"))
     return None
+
+
+def is_feedback_reply(store, message, bot_id: int) -> bool:
+    """True, если сообщение — прямой Reply на утренний разбор проекта или эскалацию."""
+    if getattr(message, "reply_to_message", None) is None:
+        return False
+    return _read_feedback_context(store, message, bot_id, reply_only=True) is not None
 
 
 async def handle_command_or_feedback(
@@ -1060,6 +1250,7 @@ async def handle_command_or_feedback(
     author = store.person_name(message.from_user.id) or (message.from_user.first_name or "?")
     known_people, _, by_username = _people_index(store, code)
     roles_block = _format_roles_block(store, code)
+    reminders_block = _format_reminders_block(store, prof.get("chat_id"), tz)
     chat_context = _recent_chat_context(store, prof.get("chat_id"), code, tz,
                                         exclude_msg_id=getattr(message, "message_id", None))
     reply_msg = getattr(message, "reply_to_message", None)
@@ -1078,8 +1269,9 @@ async def handle_command_or_feedback(
         author=author,
         people=", ".join(known_people[:30]) or "не указаны",
         roles_block=roles_block,
+        reminders_block=reminders_block,
         chat_context=chat_context,
-        open_items=_format_open_items(shown_rows, tz),
+        open_items=_format_open_items(shown_rows, tz, store=store, code=code, today=now.date()),
         replied_block=replied_block,
         reply_text=_resolve_mentions(clean[:FEEDBACK_CHAR_LIMIT], by_username),
     )
@@ -1097,6 +1289,7 @@ async def handle_command_or_feedback(
         prof, shown_rows, data, known_people,
         can_ed=can_ed, user_id=message.from_user.id, author=author,
         chat_id=message.chat.id, msg_id=message.message_id, ts_iso=now.isoformat(),
+        store=store,
     )
     if built is None:
         return False
@@ -1125,7 +1318,7 @@ def _proposal_keyboard(token: str):
 def _build_proposal(
     prof: dict, open_rows: list[dict], data: dict, known_people: list[str],
     *, can_ed: bool, user_id: int, author: str, chat_id: int, msg_id: int, ts_iso: str,
-    sync_rowid_to: int | None = None, show_card_after: bool = False,
+    sync_rowid_to: int | None = None, show_card_after: bool = False, store=None,
 ) -> tuple[dict, str] | None:
     code = (prof.get("code") or "").strip().casefold()
     open_by_id = {r["id"]: r for r in open_rows}
@@ -1173,6 +1366,14 @@ def _build_proposal(
         elif wf and wf != WAIT_CLEAR and wf != row.get("waiting_for"):
             fields["waiting_for"] = wf
             diff_parts.append(f"ждём: {wf}")
+        sn = _parse_snooze_update(entry.get("snooze_until"))
+        cur_sn = get_item_snooze(store, code, iid) if store is not None else None
+        if sn == WAIT_CLEAR and (cur_sn is not None or store is None):
+            fields["snooze_until"] = WAIT_CLEAR
+            diff_parts.append("пауза снята")
+        elif isinstance(sn, date) and sn != cur_sn:
+            fields["snooze_until"] = sn.isoformat()
+            diff_parts.append(f"пауза до {sn:%d.%m}")
         note = str(entry.get("note") or "").strip()[:200]
         if note:
             prev = (row.get("details") or "").strip()
@@ -1316,6 +1517,7 @@ def apply_proposal(store, proposal: dict, tz) -> list[str]:
         op = act.get("op")
         if op == "close":
             items.close(code, int(act["id"]), reason=act.get("reason") or "Подтвердили в чате")
+            set_item_snooze(store, code, int(act["id"]), None)
             notes.append(f"Закрыл «{act['title']}» ({act.get('reason') or 'готово'}).")
         elif op == "update":
             iid = int(act["id"])
@@ -1340,9 +1542,22 @@ def apply_proposal(store, proposal: dict, tz) -> list[str]:
                 note = str(raw_f["note"]).strip()[:200]
                 if note and note not in prev:
                     kwargs["details"] = (prev + "\n" + note).strip() if prev else note
+            sn_changed = False
+            if "snooze_until" in raw_f:
+                sn_val = raw_f["snooze_until"]
+                if sn_val in (None, WAIT_CLEAR):
+                    set_item_snooze(store, code, iid, None)
+                    sn_changed = True
+                else:
+                    sn_d = _valid_date(sn_val)
+                    if sn_d:
+                        set_item_snooze(store, code, iid, sn_d)
+                        sn_changed = True
             if kwargs:
                 items.update(code, iid, **kwargs)
                 notes.append(f"Обновил «{act['title']}» — {act.get('diff') or 'обновлён ход дела'}.")
+            elif sn_changed:
+                notes.append(f"Обновил «{act['title']}» — {act.get('diff') or 'обновлена пауза'}.")
         elif op == "create":
             items.create(
                 code, title=act["title"], owner=act.get("owner"),
@@ -1407,7 +1622,10 @@ async def handle_callback(store, out, cb, tz, *, is_owner: bool = False) -> bool
 
     if proposal.get("show_card_after") and prof and msg is not None:
         today = datetime.now(tz).date()
-        md, pairs = render_morning_markdown(store, prof, today, tz)
+        cur_open = pi.ProjectItems(store).list(code, status="open")
+        cb_bot = getattr(cb, "bot", None) or getattr(msg, "bot", None)
+        absent = await _detect_absent_members(store, prof, cur_open, out=out, bot=cb_bot)
+        md, pairs = render_morning_markdown(store, prof, today, tz, absent_members=absent)
         if md and pairs:
             sent = await out.to(FEATURE).send_md(msg.chat.id, md)
             mid = getattr(sent, "message_id", None)
@@ -1448,7 +1666,7 @@ async def handle_refresh(store, out, llm, message, prof: dict, tz, *, is_owner: 
                 prof, dry["open_rows"], dry["data"], dry["known_people"],
                 can_ed=can_ed, user_id=message.from_user.id, author=author,
                 chat_id=message.chat.id, msg_id=message.message_id, ts_iso=now.isoformat(),
-                sync_rowid_to=dry["max_rowid"], show_card_after=True,
+                sync_rowid_to=dry["max_rowid"], show_card_after=True, store=store,
             )
             if built is not None:
                 proposal, preview = built
@@ -1456,7 +1674,11 @@ async def handle_refresh(store, out, llm, message, prof: dict, tz, *, is_owner: 
                 return True
             if dry["max_rowid"] > dry["last_rowid"]:
                 store.kv_set(f"project_live:sync_rowid:{code}", str(dry["max_rowid"]))
-        md, pairs = render_morning_markdown(store, prof, now.date(), tz)
+        cur_open = pi.ProjectItems(store).list(code, status="open")
+        absent = await _detect_absent_members(
+            store, prof, cur_open, out=out, bot=getattr(message, "bot", None),
+        )
+        md, pairs = render_morning_markdown(store, prof, now.date(), tz, absent_members=absent)
         if not md or not pairs:
             empty_txt = f"По {html.escape(projects_mod.display_title(prof))} сейчас открытых дел нет, новых сдвигов не нашёл."
             if status_msg is not None and hasattr(status_msg, "edit_text"):

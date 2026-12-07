@@ -676,6 +676,123 @@ def run_tests() -> int:
         check('"projects", "project", "проекты", "закрытые"' in main_src,
               "project_wiki_report(public): поддержан /ingest projects")
 
+        # 18. Согласованность разбора проектов и напоминаний (v0.59.0)
+        from datetime import timezone
+        from types import SimpleNamespace
+        from sirius import project_items as _pi59, project_live as _pl59, reminders as _rem59
+        st_59 = store_mod.Store(Path(tmp) / "v059.sqlite3")
+        tz_59 = _ZI("Europe/Moscow")
+        cid_59 = -10059001
+        st_59.register_chat(cid_59, "Проект Альфа", "active")
+        st_59.touch_person(501, "olga_lead", "Ольга", private_ok=True)
+        st_59.touch_person(502, "ivan_dev", "Иван", private_ok=True)
+        st_59.touch_person(503, "maria_an", "Мария", private_ok=True)
+        prof_59 = _proj.register_project(
+            st_59, cid_59, "Проект Альфа", code="alpha59", mode=_proj.ACTIVE, curators=["Ольга"],
+        )
+        items_59 = _pi59.ProjectItems(st_59)
+        it_59 = items_59.create("alpha59", title="Собрать сводный отчёт", owner="Мария", opened_on=date(2026, 12, 4))
+        it_59b = items_59.create("alpha59", title="Проверить бюджет кампании", owner="Иван", opened_on=date(2026, 12, 4))
+
+        # 18.1 is_feedback_reply + приоритет в bot/main.py
+        st_59.kv_set(f"project_live:context:{cid_59}:777", json.dumps({"project": "alpha59", "pairs": [[it_59["id"], 1]]}))
+        fake_rep = SimpleNamespace(
+            chat=SimpleNamespace(id=cid_59, type="supergroup"),
+            reply_to_message=SimpleNamespace(message_id=777, from_user=SimpleNamespace(id=999, is_bot=True)),
+        )
+        fake_other = SimpleNamespace(
+            chat=SimpleNamespace(id=cid_59, type="supergroup"),
+            reply_to_message=SimpleNamespace(message_id=888, from_user=SimpleNamespace(id=999, is_bot=True)),
+        )
+        check(_pl59.is_feedback_reply(st_59, fake_rep, 999) is True
+              and _pl59.is_feedback_reply(st_59, fake_other, 999) is False,
+              "v0.59.0(public): is_feedback_reply отличает Reply на разбор от чужих сообщений")
+        check("is_feedback_reply" in main_src and "deferred_reminder" in main_src,
+              "v0.59.0(public): приоритет ответа на разбор подключён в bot/main.py")
+
+        # 18.2 snooze_until скрывает дело до даты и возвращает в указанный день
+        _pl59.set_item_snooze(st_59, "alpha59", it_59["id"], date(2026, 12, 9))
+        md_tue, pairs_tue = _pl59.render_morning_markdown(st_59, prof_59, date(2026, 12, 8), tz_59)
+        md_wed, pairs_wed = _pl59.render_morning_markdown(st_59, prof_59, date(2026, 12, 9), tz_59)
+        check(md_tue and it_59["id"] not in [p[0] for p in pairs_tue] and "на паузе: 1" in md_tue,
+              "v0.59.0(public): snooze_until скрывает дело из утреннего разбора до даты")
+        check(md_wed and it_59["id"] in [p[0] for p in pairs_wed],
+              "v0.59.0(public): в день возврата дело снова попадает в утренний разбор")
+
+        # 18.3 Проверка присутствия ответственного в чате (отсутствующий → куратор с пометкой)
+        async def _check_59():
+            async def _mem(cid, uid):
+                return uid != 503  # Марии нет в чате
+
+            absent = await _pl59._detect_absent_members(
+                st_59, prof_59, items_59.list("alpha59", status="open"), is_member_fn=_mem,
+            )
+            check(absent == {"Мария"}, f"v0.59.0(public): _detect_absent_members: {absent}")
+            md_abs, _ = _pl59.render_morning_markdown(st_59, prof_59, date(2026, 12, 9), tz_59, absent_members=absent)
+            check(md_abs and "@maria_an" not in md_abs and "@olga_lead" in md_abs
+                  and "исполнителя (Мария) нет в этом чате" in md_abs,
+                  "v0.59.0(public): отсутствующий участник не тегается, пункт уходит куратору")
+
+            # 18.4 Защита запасного парсера напоминаний + честный статус-ответ
+            sent_59: list[tuple[str, object]] = []
+
+            class _Out59:
+                modes = SimpleNamespace(get=lambda f: "on")
+
+                def to(self, feat):
+                    class _Ch:
+                        async def reply(self, msg, text, **kw):
+                            sent_59.append((text, kw.get("reply_markup")))
+                            return SimpleNamespace(message_id=300 + len(sent_59))
+                    return _Ch()
+
+            class _BadLLM59:
+                available = True
+
+                async def run(self, prompt, **kw):
+                    raise RuntimeError("timeout")
+
+            now_59 = datetime(2026, 12, 7, 9, 44, tzinfo=tz_59)
+            m_comp = SimpleNamespace(
+                chat=SimpleNamespace(id=cid_59, type="supergroup", title="Проект Альфа"),
+                from_user=SimpleNamespace(id=501, first_name="Ольга", last_name="", username="olga_lead", is_bot=False),
+                message_id=401, reply_to_message=None,
+            )
+            comp_txt = (
+                "Марии нет в этом чате, срок до конца недели, каждый день не нужно напоминать по ней, "
+                "в следующий раз напомни в среду. По бюджету сегодня посмотрю. Статьи ещё не прислали, тегай Ивана"
+            )
+            ok_c = await _rem59.try_handle(st_59, _Out59(), _BadLLM59(), m_comp, comp_txt, owner_id=9001, tz=tz_59, now=now_59)
+            check(ok_c and not st_59.list_reminders(chat_id=cid_59, status="active")
+                  and "Не уверен" in sent_59[-1][0],
+                  "v0.59.0(public): при сбое LLM на составном ответе с отрицанием будильник не создаётся")
+
+            rem_ok = st_59.add_reminder(
+                chat_id=cid_59, source_chat_id=cid_59, author_id=501, author_name="Ольга",
+                target_id=501, target_name="Ольга", target_username="olga_lead",
+                text="проверить отчёт", schedule_kind="once", weekdays=[], day_of_month=None,
+                time_hm="11:00",
+                next_run_ts=datetime(2026, 12, 9, 11, 0, tzinfo=tz_59).astimezone(timezone.utc).isoformat(),
+            )
+            st_59.append_reminder_msg(rem_ok["id"], cid_59, 405)
+            m_q59 = SimpleNamespace(
+                chat=SimpleNamespace(id=cid_59, type="supergroup", title="Проект Альфа"),
+                from_user=SimpleNamespace(id=501, first_name="Ольга", last_name="", username="olga_lead", is_bot=False),
+                message_id=406, reply_to_message=SimpleNamespace(message_id=405),
+            )
+            ok_q59 = await _rem59.try_handle(
+                st_59, _Out59(), None, m_q59, "что ты будешь напоминать в 10:00?",
+                owner_id=9001, tz=tz_59, now=now_59,
+            )
+            check(ok_q59 and "сейчас активно" in sent_59[-1][0] and sent_59[-1][1] is not None
+                  and st_59.get_reminder(rem_ok["id"])["time_hm"] == "11:00",
+                  "v0.59.0(public): реплай-вопрос на напоминание отдаёт честный статус + кнопки и не переносит время")
+            check("АКТИВНЫЕ НАПОМИНАНИЯ В ЭТОМ ЧАТЕ" in _pl59._format_reminders_block(st_59, cid_59, tz_59),
+                  "v0.59.0(public): _format_reminders_block передаёт активные напоминания в контекст синка")
+
+        asyncio.run(_check_59())
+        st_59.close()
+
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1
 

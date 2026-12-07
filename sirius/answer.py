@@ -251,6 +251,8 @@ class Brain:
                         proj_blocks.append(f"[Роли в проекте {projects_mod.display_title(project_prof)}]\n{roles_txt}")
                     open_rows = pi_mod.ProjectItems(self.store).list(project_prof["code"], status="open")
                     if open_rows:
+                        from . import project_live as pl_mod
+                        today_d = self._today()
                         p_lines = [f"[Открытые дела проекта {projects_mod.display_title(project_prof)} ({len(open_rows)})]"]
                         for r in open_rows[:12]:
                             ln = "• " + r["title"]
@@ -260,11 +262,27 @@ class Brain:
                                 ln += f" · до {r['due']}"
                             if r.get("waiting_for"):
                                 ln += f" · ждём: {r['waiting_for']}"
+                            sn = pl_mod.get_item_snooze(self.store, project_prof["code"], r["id"])
+                            if sn and today_d < sn:
+                                ln += f" · на паузе до {sn:%d.%m}"
                             if r.get("details"):
                                 last_note = str(r["details"]).strip().splitlines()[-1][:200]
                                 ln += f" · статус: {last_note}"
                             p_lines.append(ln)
                         proj_blocks.append("\n".join(p_lines))
+                    if hasattr(self.store, "list_reminders"):
+                        try:
+                            from . import reminders as rem_mod
+                            rems_p = self.store.list_reminders(chat_id=chat_id, status="active")
+                            if rems_p:
+                                r_lines = ["[Активные напоминания в этом чате]"]
+                                for rm in rems_p[:10]:
+                                    sched = rem_mod.format_schedule_ru(rm, self.tz)
+                                    who_r = f" ({rm['target_name']})" if rm.get("target_name") else ""
+                                    r_lines.append(f"• #{rm['id']} · {sched}{who_r} — {(rm.get('text') or '')[:120]}")
+                                proj_blocks.append("\n".join(r_lines))
+                        except Exception:
+                            pass
                     recent_p = self.store.recent_messages(chat_id, limit=25)
                     if recent_p:
                         from . import project_live as pl_mod

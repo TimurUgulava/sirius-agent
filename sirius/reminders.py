@@ -85,6 +85,25 @@ _RESCHEDULE_HINT_RE = re.compile(
     r"понедельник\w*|вторник\w*|сред[ауе]|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*)",
     re.IGNORECASE,
 )
+_EXPLICIT_RESCHEDULE_RE = re.compile(
+    r"\b(?:перенес\w*|сдвин\w*|давай\s+(?:в|на)|лучше\s+(?:в|на)|поставь\s+(?:в|на))\b",
+    re.IGNORECASE,
+)
+_QUESTION_REPLY_RE = re.compile(
+    r"(?:\?|\b(?:что\s+(?:ты|это|будет|будешь)|когда\s+(?:будет|прид[её]т|сработает)|"
+    r"во\s+сколько|кому|куда|почему|зачем|какое|какой|покажи|проверь)\b)",
+    re.IGNORECASE,
+)
+_NEGATED_RECURRING_RE = re.compile(
+    r"(?:(?:каждый\s+день|ежедневно|по\s+будням|каждый\s+будний\s+день|"
+    r"кажд\w+\s+(?:недел\w*|понедельник\w*|вторник\w*|сред\w*|четверг\w*|пятниц\w*|суббот\w*|воскресень\w*))"
+    r"[^.!?\n]{0,30}\bне\s+(?:нужно|надо|стоит|напомина\w*|д[её]рга\w*|пинг\w*))"
+    r"|(?:\bне\s+(?:нужно|надо|стоит)\s+(?:мне\s+|нам\s+)?(?:напомина\w*|д[её]рга\w*|пинг\w*)"
+    r"[^.!?\n]{0,30}(?:каждый\s+день|ежедневно|по\s+будням|кажд\w+))"
+    r"|(?:\bне\s+(?:напомина\w*|д[её]рга\w*|пинг\w*)\s+(?:мне\s+|нам\s+|по\s+\w+\s+)?"
+    r"(?:каждый\s+день|ежедневно|по\s+будням|кажд\w+))",
+    re.IGNORECASE,
+)
 _RETRO_MEMORY_RE = re.compile(
     r"^\s*(?:а\s+)?напомни(?:\s*,?\s*пожалуйста)?[\s,]+(?:"
     r"о\s+ч[её]м|про\s+что|что\s+(?:мы|он|она|они|было|там|решили|обсуждали|договорились|за\s+)|"
@@ -141,7 +160,8 @@ _PARSE_PROMPT = """Ты разбираешь сообщение пользова
 1. Если спрашивают о прошлом («напомни, о чём мы договорились», «напомни срок») — верни `"action": "not_reminder"`.
 2. Если просят напомнить в будущем или регулярно — `"action": "create"`.
 3. Если тема не названа в сообщении, возьми её из последних сообщений чата.
-4. Расписание строго календарное (0=пн..6=вс). По умолчанию `time_hm = "10:00"`, `destination = "here"`, `target = "self"`."""
+4. Расписание строго календарное (0=пн..6=вс). По умолчанию `time_hm = "10:00"`, `destination = "here"`, `target = "self"`.
+5. ОТРИЦАНИЯ И СОСТАВНЫЕ ОТВЕТЫ: если человек пишет «каждый день не нужно напоминать, напомни в среду» — это НЕ `daily`! Если в сообщении вперемешку статусы нескольких разных задач и отмена ежедневных пингов по разбору — верни `"action": "not_reminder"`, не заводи будильник со всем текстом сообщения."""
 
 
 def _keyboard(rows: list[list[tuple[str, str]]]):
@@ -476,7 +496,8 @@ def _match_active_reminder(text: str, active: list[dict]) -> int | None:
 
 
 def _parse_fallback(text: str, now_local: datetime, *, people_names: list[str],
-                    history: list[dict], active: list[dict]) -> dict:
+                    history: list[dict], active: list[dict],
+                    llm_failed: bool = False) -> dict:
     s = (text or "").strip()
     if _LIST_RE.search(s):
         return {"action": "list"}
@@ -485,8 +506,16 @@ def _parse_fallback(text: str, now_local: datetime, *, people_names: list[str],
     if _RETRO_MEMORY_RE.search(s) and not _FUTURE_HINT_RE.search(s):
         return {"action": "not_reminder"}
 
+    has_neg_recurring = bool(_NEGATED_RECURRING_RE.search(s))
+    sentences = [p.strip() for p in re.split(r"[.!?\n]+", s) if len(p.strip()) >= 5]
+    is_composite = len(s) > 160 or len(sentences) >= 3
+    if (llm_failed and (has_neg_recurring or is_composite)) or (has_neg_recurring and is_composite):
+        return {"action": "clarify"}
+
     destination = "here"
-    work = s
+    work = _NEGATED_RECURRING_RE.sub(" ", s).strip() if has_neg_recurring else s
+    if not work:
+        return {"action": "clarify"}
     if re.search(r"\bв\s+(?:личку|лс|личные)\b", work, re.IGNORECASE):
         destination = "dm"
         work = re.sub(r"\b(?:мне\s+)?в\s+(?:личку|лс|личные)\b", " ", work, flags=re.IGNORECASE)
@@ -603,14 +632,22 @@ async def _parse_request(
             recent_chat=recent_str,
             text=text.strip()[:500],
         )
+        llm_failed = False
         try:
             raw = await llm.run(prompt, task_class="qa_fast", timeout=45)
             parsed = _extract_json(raw)
             if parsed and parsed.get("action") in ("create", "list", "cancel", "reschedule", "not_reminder"):
                 return parsed
+            llm_failed = True
         except Exception as exc:                             # noqa: BLE001
+            llm_failed = True
             log.warning("разбор напоминания LLM не удался (%s) — использую локальный разбор", type(exc).__name__)
-    return _parse_fallback(text, now_local, people_names=people_names, history=history, active=active)
+    else:
+        llm_failed = False
+    return _parse_fallback(
+        text, now_local, people_names=people_names, history=history, active=active,
+        llm_failed=llm_failed,
+    )
 
 
 def _resolve_person(store, name: str | None) -> dict | None:
@@ -660,6 +697,39 @@ def can_manage(store, owner_id: int, rem: dict, user_id: int) -> bool:
 
 def confirm_buttons(rid: int):
     return _keyboard([[("❌ Отменить", f"{CB_PREFIX}:{rid}:cancel")]])
+
+
+def manage_buttons(rem: dict):
+    rid = rem["id"]
+    cancel_label = "❌ Отключить повтор" if (rem.get("schedule_kind") or "once") != "once" else "❌ Отменить"
+    return _keyboard([[
+        ("⏳ На завтра", f"{CB_PREFIX}:{rid}:tomorrow"),
+        (cancel_label, f"{CB_PREFIX}:{rid}:cancel"),
+    ]])
+
+
+def render_status_card(store, rem: dict, tz: ZoneInfo) -> str:
+    """Честная карточка фактического состояния напоминания из БД."""
+    rid = rem["id"]
+    status = rem.get("status") or "active"
+    body = html.escape(rem.get("text") or "", quote=False)
+    if status == "cancelled":
+        return f"⏰ Напоминание <b>#{rid}</b> уже отменено — ничего присылать не буду.\n<i>Текст был: {body}</i>"
+    if status == "done":
+        return f"⏰ Напоминание <b>#{rid}</b> уже закрыто — больше срабатывать не будет.\n<i>Текст был: {body}</i>"
+    sched = html.escape(format_schedule_ru(rem, tz), quote=False)
+    nxt = _next_local(rem, tz)
+    nxt_s = f" (ближайшее — {nxt.strftime('%d.%m')} в {nxt.strftime('%H:%M')})" if nxt else ""
+    who = _target_tag(store, rem) if rem.get("chat_id", 0) < 0 else (rem.get("target_name") or "тебе в личку")
+    lines = [
+        f"⏰ <b>Напоминание #{rid} сейчас активно</b>",
+        f"• Расписание: {sched}{nxt_s}",
+    ]
+    if who:
+        lines.append(f"• Кому: {who}")
+    lines.append(f"• Текст: {body}")
+    lines.append("\n<i>Если оно лишнее или нужно сдвинуть — нажми кнопку ниже или ответь «отмени» / «перенеси на …».</i>")
+    return "\n".join(lines)
 
 
 def delivery_buttons(rem: dict):
@@ -755,6 +825,14 @@ async def _handle_reply_manage(
             return True
         await asyncio.to_thread(store.update_reminder, rem["id"], status="cancelled", override_run_ts=None)
         await out.to(FEATURE).reply(message, f"❌ Напоминание #{rem['id']} отменено.", parse_mode="HTML")
+        return True
+    if _QUESTION_REPLY_RE.search(low) and not _EXPLICIT_RESCHEDULE_RE.search(low):
+        fresh = await asyncio.to_thread(store.get_reminder, rem["id"]) or rem
+        reply = render_status_card(store, fresh, tz)
+        kb = manage_buttons(fresh) if (fresh.get("status") or "active") == "active" else None
+        sent = await out.to(FEATURE).reply(message, reply, parse_mode="HTML", reply_markup=kb)
+        if getattr(sent, "message_id", None):
+            await asyncio.to_thread(store.append_reminder_msg, fresh["id"], message.chat.id, sent.message_id)
         return True
     if _RESCHEDULE_HINT_RE.search(low):
         if not can_manage(store, owner_id, rem, user.id):
@@ -855,6 +933,14 @@ async def try_handle(
     action = parsed.get("action")
     if action == "not_reminder" or not action:
         return False
+    if action == "clarify":
+        await out.to(FEATURE).reply(
+            message,
+            "Не уверен, что правильно понял расписание напоминания — "
+            "напиши, пожалуйста, коротко в одном сообщении, когда и о чём напомнить "
+            "(например: «напомни в среду в 11:00 по отчёту»).",
+        )
+        return True
     if action == "list":
         await out.to(FEATURE).reply(message, render_list(store, active, tz, is_private=is_private), parse_mode="HTML")
         return True

@@ -1049,13 +1049,14 @@ async def on_voice_message(message: Message):
         called, cleaned = _mentioned_bot(transcript, bot_me.username or "", rt.cfg.profile.bot_name)
         is_reply_to_bot = bool(message.reply_to_message and message.reply_to_message.from_user and message.reply_to_message.from_user.id == bot_me.id)
         if called or is_reply_to_bot:
-            from sirius import reminders
-            if await reminders.try_handle(
+            from sirius import project_live, reminders
+            fb_reply = is_reply_to_bot and project_live.is_feedback_reply(rt.store, message, bot_me.id)
+            if not fb_reply and await reminders.try_handle(
                 rt.store, rt.out, rt.llm, message, cleaned,
                 owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
             ):
                 return
-            await process_team_turn(message, cleaned, author)
+            await process_team_turn(message, cleaned, author, deferred_reminder=fb_reply)
     else:
         await process_private_turn(message, transcript, author)
 
@@ -1154,13 +1155,14 @@ async def on_text_message(message: Message):
                 return
 
     if called or is_reply_to_bot:
-        from sirius import reminders
-        if await reminders.try_handle(
+        from sirius import project_live, reminders
+        fb_reply = is_reply_to_bot and project_live.is_feedback_reply(rt.store, message, bot_me.id)
+        if not fb_reply and await reminders.try_handle(
             rt.store, rt.out, rt.llm, message, cleaned,
             owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
         ):
             return
-        await process_team_turn(message, cleaned, author)
+        await process_team_turn(message, cleaned, author, deferred_reminder=fb_reply)
 
 
 _CAPABILITIES_RE = re.compile(
@@ -1196,15 +1198,21 @@ async def process_private_turn(message: Message, text: str, author: str) -> None
         return
 
     from sirius import project_live, reminders
-    if await reminders.try_handle(
+    bot_me = await rt.bot.get_me()
+    fb_reply = project_live.is_feedback_reply(rt.store, message, bot_me.id)
+    if not fb_reply and await reminders.try_handle(
         rt.store, rt.out, rt.llm, message, text,
         owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
     ):
         return
-    bot_me = await rt.bot.get_me()
     if await project_live.handle_command_or_feedback(
         rt.store, rt.out, rt.llm, rt.cfg, message, text,
         bot_id=bot_me.id, tz=rt.tz, is_owner=is_owner,
+    ):
+        return
+    if fb_reply and await reminders.try_handle(
+        rt.store, rt.out, rt.llm, message, text,
+        owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
     ):
         return
 
@@ -1255,16 +1263,23 @@ async def process_private_turn(message: Message, text: str, author: str) -> None
     )
 
 
-async def process_team_turn(message: Message, text: str, author: str) -> None:
+async def process_team_turn(
+    message: Message, text: str, author: str, *, deferred_reminder: bool = False,
+) -> None:
     assert rt is not None
     if await handle_zoom_request(message, text):
         return
 
-    from sirius import project_live
+    from sirius import project_live, reminders
     bot_me = await rt.bot.get_me()
     if await project_live.handle_command_or_feedback(
         rt.store, rt.out, rt.llm, rt.cfg, message, text,
         bot_id=bot_me.id, tz=rt.tz, is_owner=rt.access.is_owner(message.from_user),
+    ):
+        return
+    if deferred_reminder and await reminders.try_handle(
+        rt.store, rt.out, rt.llm, message, text,
+        owner_id=rt.cfg.owner_chat_id, tz=rt.tz,
     ):
         return
     await rt.brain.answer(
