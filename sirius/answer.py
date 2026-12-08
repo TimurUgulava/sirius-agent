@@ -19,10 +19,29 @@ _SOURCES_RE = re.compile(
     re.I,
 )
 _BOARD_HINT_RE = re.compile(
-    r"\b(?:на\s+доск[еу]|мои\s+задач|что\s+у\s+меня\s+на\s+сегодня|просроч|карточк|дедлайн|закр(?:ой|ыть)\s+задач|поставь\s+срок|заведи\s+задач)\b",
+    r"(?:\b(?:на\s+доск[еу]|по\s+доске|доск[аеиуо]й?|б[эе]клог\w*|мои\s+задач\w*|что\s+у\s+меня\s+на\s+сегодня|"
+    r"просроч\w*|карточк\w*|дедлайн\w*|закр(?:ой|ыть)\s+задач\w*|поставь\s+срок|заведи\s+задач\w*)\b|"
+    r"(?<![\d.])\d{1,3}(?:-?(?:я|й|ю|ой|ей))?\s+цел[ьиюея]\w*|"
+    r"(?:что|как)\s+(?:с|по)\s+(?:цел[ьиюея]|задач|карточк))",
+    re.I,
+)
+_DEEP_RE = re.compile(
+    r"(?:подумай\s+глубже|глубже\s+подумай|глубок\w+\s+(?:анализ|разбор)|разбери\s+подробно|подробн\w+\s+разбор)",
+    re.I,
+)
+_LIST_RE = re.compile(
+    r"(?:полн\w+\s+(?:список|перечен)|перечисли\s+вс[её]|выпиши\s+вс[её]|вс[её]\s+(?:задач|карточк|цел)[ией]?)",
     re.I,
 )
 _ACTIONS_RE = re.compile(r"\n*ACTIONS:\s*(\[.*\])\s*$", re.S)
+_ACTIONS_STREAM_RE = re.compile(r"(?:\n|^)\s*ACTIONS(?::.*)?$", re.S)
+
+
+def _strip_actions_preview(raw_text: str) -> str:
+    """Убирает технический хвост `ACTIONS: [...]` во время живой допечатки ответа."""
+    if not raw_text:
+        return ""
+    return _ACTIONS_STREAM_RE.sub("", raw_text).rstrip()
 
 
 @dataclass
@@ -201,10 +220,19 @@ class Brain:
                     asker=asker_name,
                     question=question,
                 )
-                task_cls = "qa_deep" if plan.depth == "deep" else "qa_fast"
+                wants_deep = (
+                    plan.depth == "deep"
+                    or plan.listing
+                    or bool(_DEEP_RE.search(question))
+                    or bool(_LIST_RE.search(question))
+                )
+                task_cls = "qa_deep" if wants_deep else "qa_fast"
                 with llm_mod.purpose("qa:board"):
                     raw_reply = await self._generate_with_stream(
-                        prompt, task_cls, out, placeholder, is_group=not is_private, allow_stream=False
+                        prompt, task_cls, out, placeholder,
+                        is_group=not is_private,
+                        allow_stream=(self.modes.get("fast_answer") == modes_mod.ON),
+                        clean=_strip_actions_preview,
                     )
                 m_act = _ACTIONS_RE.search(raw_reply)
                 reply_md = raw_reply
@@ -556,10 +584,11 @@ class Brain:
         return "\n".join(lines)
 
     async def _generate_with_stream(self, prompt: str, task_cls: str, out: outbox.Outbox,
-                                    placeholder, *, is_group: bool, allow_stream: bool) -> str:
+                                    placeholder, *, is_group: bool, allow_stream: bool,
+                                    clean=None) -> str:
         if not allow_stream or placeholder is None:
             return await self.llm.run(prompt, task_class=task_cls, timeout=180)
-        streamer = outbox.AnswerStream(out, "qa", placeholder, is_group=is_group)
+        streamer = outbox.AnswerStream(out, "qa", placeholder, is_group=is_group, clean=clean)
         try:
             return await self.llm.run_stream(
                 prompt, task_class=task_cls, timeout=180, on_text=streamer.push

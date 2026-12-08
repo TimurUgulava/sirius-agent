@@ -237,6 +237,27 @@ def parse_numbered_reply(text: str, numbered: list[dict], today: date) -> list[d
     return ops
 
 
+_WHOLE_BOARD_RE = re.compile(
+    r"вс[яюе]\s+доск|по\s+всей\s+доске|доск\w*\s+целиком|"
+    r"что\s+(?:у\s+нас\s+)?(?:на|по)\s+доске\s*\??$|что\s+горит|узк\w+\s+мест|"
+    r"просроч|общ\w+\s+картин|как\s+(?:у\s+нас\s+)?дела\s+(?:на|по)\s+доске|"
+    r"срез\s+(?:ситуац|по\s+доск|доск)|ситуаци\w*\s+(?:на|по)\s+доск|"
+    r"сводк\w*\s+(?:на|по)\s+доск|что\s+происходит|"
+    r"без\s+(?:ответственн|хозяин|срок)|нет\s+(?:ответственн|хозяин|срок)|"
+    r"сколько\s+(?:всего\s+)?(?:карточек|целей|задач)",
+    re.I,
+)
+_FILTER_STOP = (
+    "цел", "задач", "карточ", "доск", "недел", "хозя", "срок", "колонк",
+    "бэклог", "беклог", "сегодн", "завтр", "работ", "сделат", "какие", "какой",
+    "котор", "сейчас", "план", "месяц", "делат", "нужн", "можно", "сделан",
+    "открыт", "закрыт", "горит", "просроч", "статус", "что", "кто", "когда",
+    "клиент", "компани", "проект",
+    "январ", "феврал", "март", "апрел", "июн", "июл", "август",
+    "сентябр", "октябр", "ноябр", "декабр",
+)
+
+
 class BoardAdapter(ABC):
     provider_name: str = "none"
 
@@ -276,11 +297,18 @@ class BoardAdapter(ABC):
 
     def format_context(self, snap: BoardSnapshot, today: date,
                        *, query: str = "", terms: list[str] | None = None) -> str:
-        """Компактное текстовое представление доски для промпта модели."""
-        words = [w.lower() for w in (terms or []) if len(w) >= 3]
+        """Компактное текстовое представление доски для промпта модели.
+
+        До 100 карточек (и всегда на обзорных вопросах вроде «что горит», «срез ситуации»,
+        «без ответственного») отдаём доску целиком: так не теряются нужные карточки и
+        стабильно работает prefix-кэш LLM.
+        """
+        raw_words = [w.lower() for w in (terms or []) if len(w) >= 3]
+        words = [w for w in raw_words if not any(w.startswith(s) for s in _FILTER_STOP)]
         lines = [f"Доска: «{snap.board_title}» (провайдер: {snap.provider})"]
         total_tasks = sum(len(c.tasks) for c in snap.columns)
-        filter_needed = total_tasks > 45 and bool(words)
+        whole_board = bool(query and _WHOLE_BOARD_RE.search(query))
+        filter_needed = total_tasks > 100 and bool(words) and not whole_board
 
         for col in snap.columns:
             if col.kind == "done":
@@ -298,7 +326,8 @@ class BoardAdapter(ABC):
                 else:
                     visible = col.tasks[:8]
             lines.append(f"\n[{col.title}] ({col.kind}, карточек: {len(col.tasks)})")
-            for t in visible[:30]:
+            cap = 30 if filter_needed else 60
+            for t in visible[:cap]:
                 who = ", ".join(t.assignees) if t.assignees else "без ответственного"
                 due = f", срок {t.deadline}" if t.deadline else ""
                 done = " [ЗАКРЫТА]" if t.completed else ""

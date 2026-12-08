@@ -26,6 +26,14 @@ _PARSE_WORDS = (
     "unexpected end tag",
     "unclosed start tag",
 )
+_NETWORK_TYPES = (
+    "TelegramNetworkError",
+    "TelegramServerError",
+    "TelegramRetryAfter",
+    "TimeoutError",
+    "ClientError",
+    "OSError",
+)
 
 
 class Captured(list):
@@ -63,6 +71,17 @@ def not_modified(err: BaseException) -> bool:
 def parse_error(err: BaseException) -> bool:
     low = str(err).lower()
     return any(w in low for w in _PARSE_WORDS)
+
+
+def network_error(err: BaseException) -> bool:
+    """Сетевой сбой или тайм-аут: сообщение могло уже дойти до Telegram, повтор дал бы дубль."""
+    if isinstance(err, (TimeoutError, OSError)):
+        return True
+    name = type(err).__name__
+    if any(t in name for t in _NETWORK_TYPES):
+        return True
+    low = str(err).lower()
+    return any(w in low for w in ("timed out", "timeout", "retry after", "flood", "bad gateway", "service unavailable"))
 
 
 def with_pilot_marks(markup, feature: str):
@@ -134,6 +153,7 @@ class _ScopedOutbox:
         if rich.AVAILABLE and reply_markup is None and self.p.modes.get("fast_answer") != modes_mod.OFF:
             send_rich = getattr(self.p.bot, "send_rich_message", None)
             if callable(send_rich):
+                sent_any = False
                 try:
                     from aiogram.types import ReplyParameters
                     parts = rich.build_parts(md_text)
@@ -144,11 +164,14 @@ class _ScopedOutbox:
                             if reply_to_message_id else None
                         )
                         last = await send_rich(chat_id, part, reply_parameters=rp)
+                        sent_any = True
                         reply_to_message_id = None
                         self.p._record(self.feature, chat_id, "rich", len(md_text), True, getattr(last, "message_id", None))
                     if last is not None:
                         return last
                 except Exception as e:
+                    if sent_any or network_error(e):
+                        raise
                     log.info("Rich не принят Telegram, фолбэк в HTML: %s", e)
         pieces = fmt.split(md_text)
         last = None
@@ -167,10 +190,11 @@ class _ScopedOutbox:
 class AnswerStream:
     """Показ ответа по мере генерации с защитой от лимитов Telegram."""
 
-    def __init__(self, outbox: Outbox, feature: str, handle, *, is_group: bool = False):
+    def __init__(self, outbox: Outbox, feature: str, handle, *, is_group: bool = False, clean=None):
         self.outbox = outbox
         self.feature = feature
         self.handle = handle
+        self.clean = clean
         self.interval = 3.0 if is_group else 1.2
         self.last_at = 0.0
         self.last_text = ""
@@ -184,7 +208,8 @@ class AnswerStream:
         now = time.monotonic()
         if now - self.last_at < self.interval:
             return
-        clean = rich.plain(raw_text).strip()
+        src = self.clean(raw_text) if callable(self.clean) else raw_text
+        clean = rich.plain(src).strip()
         if not clean or clean == self.last_text:
             return
         preview = clean[:3800] + " ▍"
@@ -220,7 +245,9 @@ class AnswerStream:
                 last = await self.outbox.to(self.feature).edit(
                     self.handle, first_html, parse_mode="HTML", reply_markup=first_mk
                 )
-            except Exception:
+            except Exception as e:
+                if network_error(e):
+                    raise
                 last = await self.outbox.to(self.feature).send(
                     self.handle.chat.id, first_html, parse_mode="HTML", reply_markup=first_mk
                 )

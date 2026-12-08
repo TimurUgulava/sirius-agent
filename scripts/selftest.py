@@ -793,6 +793,112 @@ def run_tests() -> int:
         asyncio.run(_check_59())
         st_59.close()
 
+        # 19. Спокойный тон разбора, стриминг по доске, полная доска до 100 карточек и антидубль (v0.62.0)
+        from sirius import __version__ as _ver62, answer as _ans62, modes as _m62, outbox as _ob62
+        from sirius.boards.base import BoardColumn as _BC62, BoardSnapshot as _BS62, TaskItem as _TI62
+        from sirius.boards.none import NullBoardAdapter as _NB62
+
+        check(_ver62 == "0.62.0", f"v0.62.0(public): версия __version__ == 0.62.0 (получено {_ver62})")
+
+        # 19.1 Спокойный тон в день срока и при просрочке
+        q_due_today = _pl59._item_question(
+            {"due": "2026-12-08", "last_movement": "2026-12-08T08:00:00+00:00"}, date(2026, 12, 8), tz_59
+        )
+        q_overdue = _pl59._item_question(
+            {"due": "2026-12-05", "last_movement": "2026-12-07T08:00:00+00:00"}, date(2026, 12, 8), tz_59
+        )
+        check("сегодня срок" in q_due_today and "Что уже готово" not in q_due_today,
+              f"v0.62.0(public): спокойный тон в день срока без «Что уже готово?» ({q_due_today})")
+        check("срок прошёл 05.12" in q_overdue and "Как продвигается?" in q_overdue
+              and "Что уже готово" not in q_overdue,
+              f"v0.62.0(public): мягкий вопрос на просрочке ({q_overdue})")
+
+        # 19.2 Очистка ACTIONS при живом стриме и расширенный хинт доски
+        check(_ans62._strip_actions_preview("Готов поставить срок.\n\nACTIONS: [{\"op\":\"set_deadline\"}]")
+              == "Готов поставить срок.",
+              "v0.62.0(public): _strip_actions_preview вырезает полный блок ACTIONS")
+        check(_ans62._strip_actions_preview("Готов закрыть задачу.\nACTIONS") == "Готов закрыть задачу.",
+              "v0.62.0(public): _strip_actions_preview вырезает незавершённый хвост ACTIONS во время стрима")
+        check(bool(_ans62._BOARD_HINT_RE.search("Что по 9-й цели?"))
+              and bool(_ans62._BOARD_HINT_RE.search("Что по задаче с релизом?"))
+              and bool(_ans62._BOARD_HINT_RE.search("Что в бэклоге?"))
+              and not bool(_ans62._BOARD_HINT_RE.search("Что мы решили в понедельник на созвоне?")),
+              "v0.62.0(public): _BOARD_HINT_RE ловит цели/задачи/бэклог и не путает «понедельник»")
+        check(bool(_ans62._DEEP_RE.search("подумай глубже над сроками"))
+              and bool(_ans62._LIST_RE.search("дай полный список задач")),
+              "v0.62.0(public): детекторы глубокого ответа и полного перечня для qa:board")
+
+        # 19.3 Полная доска до 100 карточек и защита обзорных вопросов
+        cols_62 = [
+            _BC62(
+                id="c1", title="В работе", kind="work",
+                tasks=[
+                    _TI62(id=f"t{i}", short_id=f"T-{i}", title=f"Задача номер {i}", column_id="c1", column_title="В работе")
+                    for i in range(1, 56)
+                ],
+            ),
+            _BC62(
+                id="c2", title="Бэклог", kind="backlog",
+                tasks=[
+                    _TI62(id=f"b{i}", short_id=f"B-{i}", title=f"Идея {i}", column_id="c2", column_title="Бэклог")
+                    for i in range(1, 20)
+                ],
+            ),
+        ]
+        snap_62 = _BS62(provider="yougile", board_title="Декабрь", columns=cols_62)
+        ctx_full = _NB62().format_context(snap_62, date(2026, 12, 8), query="срез ситуации на доске", terms=["ситуация", "декабрь"])
+        check("T-55" in ctx_full and "B-19" in ctx_full,
+              "v0.62.0(public): до 100 карточек и на обзорном вопросе доска отдаётся целиком")
+
+        # 19.4 Защита от дублей в outbox (network_error + AnswerStream clean)
+        check(_ob62.network_error(TimeoutError("timed out")) is True
+              and _ob62.network_error(RuntimeError("TelegramNetworkError: bad gateway")) is True
+              and _ob62.network_error(ValueError("can't parse entities")) is False,
+              "v0.62.0(public): network_error отличает сетевые сбои от ошибок разметки")
+
+        async def _check_62_stream():
+            edits_62: list[str] = []
+            sends_62: list[str] = []
+
+            class _FakeBot62:
+                async def edit_message_text(self, **kw):
+                    edits_62.append(kw["text"])
+                    return SimpleNamespace(message_id=10)
+
+                async def send_message(self, **kw):
+                    sends_62.append(kw["text"])
+                    return SimpleNamespace(message_id=11)
+
+            st_62 = store_mod.Store(Path(tmp) / "v062.sqlite3")
+            m_62 = _m62.Modes(st_62, 1)
+            ob_62 = _ob62.Outbox(_FakeBot62(), st_62, m_62)
+            handle_62 = SimpleNamespace(chat=SimpleNamespace(id=1), message_id=10)
+            stream_62 = _ob62.AnswerStream(ob_62, "qa", handle_62, is_group=False, clean=_ans62._strip_actions_preview)
+            await stream_62.push("Готов перенести срок.\n\nACTIONS: [{\"op\":\"set_deadline\"}]")
+            check(len(edits_62) == 1 and "ACTIONS" not in edits_62[0] and "Готов перенести срок." in edits_62[0],
+                  "v0.62.0(public): AnswerStream.push скрывает хвост ACTIONS через clean")
+
+            class _TimeoutBot62:
+                async def edit_message_text(self, **kw):
+                    raise TimeoutError("request timed out")
+
+                async def send_message(self, **kw):
+                    sends_62.append(kw["text"])
+                    return SimpleNamespace(message_id=12)
+
+            ob_62_to = _ob62.Outbox(_TimeoutBot62(), st_62, m_62)
+            stream_to = _ob62.AnswerStream(ob_62_to, "qa", handle_62, is_group=False)
+            raised_to = False
+            try:
+                await stream_to.finish("Итоговый ответ")
+            except TimeoutError:
+                raised_to = True
+            check(raised_to and len(sends_62) == 0,
+                  "v0.62.0(public): при тайм-ауте edit в AnswerStream.finish дубль через send не отправляется")
+            st_62.close()
+
+        asyncio.run(_check_62_stream())
+
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1
 

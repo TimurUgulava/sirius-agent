@@ -526,9 +526,10 @@ def _item_question(item: dict, today: date, tz) -> str:
     mv = _movement_date(item, tz)
     if (today - mv).days > STALE_DAYS:
         return f"последнее движение {mv:%d.%m}. Ещё актуально?"
-    if due and due <= today:
-        what = "сегодня срок" if due == today else f"срок прошёл {due:%d.%m}"
-        return f"по этому делу **{what}**. Что уже готово?"
+    if due and due == today:
+        return "по этому делу **сегодня срок**."
+    if due and due < today:
+        return f"по этому делу **срок прошёл {due:%d.%m}**. Как продвигается?"
     if due:
         return f"в плане стоит **{due:%d.%m}**. Всё в силе?"
     waiting = (item.get("waiting_for") or "").casefold()
