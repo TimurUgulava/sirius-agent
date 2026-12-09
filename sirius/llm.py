@@ -98,7 +98,9 @@ class LLM:
         return bool(self.api_key)
 
     def _pick_model(self, task_class: str, think: bool | None = None) -> tuple[str, int]:
-        if task_class in ("prep", "intent", "greeting", "chitchat"):
+        if task_class == "chitchat":
+            return self.fast_model, 4000
+        if task_class in ("prep", "intent", "greeting"):
             return self.fast_model, 1500
         if task_class == "project_sync":
             return (self.deep_model if think is not False else self.fast_model), 16384

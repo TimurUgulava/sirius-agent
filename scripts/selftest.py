@@ -253,7 +253,7 @@ def run_tests() -> int:
 
         f_llm = _FakeLLM([json.dumps({
             "create": [
-                {"title": "Подготовить тексты", "owner": "Иван", "due": "2026-12-07", "waiting_for": None, "msg_id": 101},
+                {"title": "Подготовить тексты", "owner": "Иван", "due": "2026-12-04", "waiting_for": None, "msg_id": 101},
                 {"title": "Отчёт клиенту", "owner": "Мария", "due": "2026-12-08", "waiting_for": None, "msg_id": 101},
             ], "update": [], "close": [],
         }, ensure_ascii=False)])
@@ -282,7 +282,7 @@ def run_tests() -> int:
             bot_id=9999, tz=tz, is_owner=False,
         ))
         apply_btn = f_out.markups[-1].inline_keyboard[0][0].callback_data
-        check(ok_fb and pi_mod.ProjectItems(st_p).get("alphaclient", p_items[0]["id"])["due"] == "2026-12-07"
+        check(ok_fb and pi_mod.ProjectItems(st_p).get("alphaclient", p_items[0]["id"])["due"] == "2026-12-04"
               and apply_btn.startswith("plp:apply:") and "срок → до 09.12" in f_out.sent[-1][2],
               "публичный Сириус: ответ на утренний разбор предлагает правку через кнопку «Применить»")
         edited = []
@@ -324,7 +324,7 @@ def run_tests() -> int:
         ))
         check(esc_early == [], "публичный Сириус: дело с будущим сроком не эскалируется раньше срока")
         with st_p._lock, st_p.db:
-            st_p.db.execute("UPDATE project_items SET due='2026-12-04' WHERE id=?", (p_items[1]["id"],))
+            st_p.db.execute("UPDATE project_items SET due='2026-12-03' WHERE id=?", (p_items[1]["id"],))
         esc_r = asyncio.run(project_live.tick_all(
             st_p, f_out, owner_uid, datetime(2026, 12, 4, 11, 0, tzinfo=tz), tz,
         ))
@@ -691,8 +691,9 @@ def run_tests() -> int:
             st_59, cid_59, "Проект Альфа", code="alpha59", mode=_proj.ACTIVE, curators=["Ольга"],
         )
         items_59 = _pi59.ProjectItems(st_59)
-        it_59 = items_59.create("alpha59", title="Собрать сводный отчёт", owner="Мария", opened_on=date(2026, 12, 4))
-        it_59b = items_59.create("alpha59", title="Проверить бюджет кампании", owner="Иван", opened_on=date(2026, 12, 4))
+        mv_59 = datetime(2026, 12, 4, 9, 0, tzinfo=tz_59).isoformat()
+        it_59 = items_59.create("alpha59", title="Собрать сводный отчёт", owner="Мария", opened_on=date(2026, 12, 4), movement_ts=mv_59)
+        it_59b = items_59.create("alpha59", title="Проверить бюджет кампании", owner="Иван", opened_on=date(2026, 12, 4), movement_ts=mv_59)
 
         # 18.1 is_feedback_reply + приоритет в bot/main.py
         st_59.kv_set(f"project_live:context:{cid_59}:777", json.dumps({"project": "alpha59", "pairs": [[it_59["id"], 1]]}))
@@ -798,7 +799,7 @@ def run_tests() -> int:
         from sirius.boards.base import BoardColumn as _BC62, BoardSnapshot as _BS62, TaskItem as _TI62
         from sirius.boards.none import NullBoardAdapter as _NB62
 
-        check(_ver62 == "0.62.0", f"v0.62.0(public): версия __version__ == 0.62.0 (получено {_ver62})")
+        check(_ver62 == "0.63.0", f"v0.63.0(public): версия __version__ == 0.63.0 (получено {_ver62})")
 
         # 19.1 Спокойный тон в день срока и при просрочке
         q_due_today = _pl59._item_question(
@@ -898,6 +899,103 @@ def run_tests() -> int:
             st_62.close()
 
         asyncio.run(_check_62_stream())
+
+        # 20. v0.63.0: формат 2В (3 блока), эскалации 11:00 без дубля сегодня, контекст лички 2ч, Zoom-защита и честная болталка
+        from datetime import timedelta as _td63
+        from sirius import llm as _llm63, prompts as _pr63, zoom as _zoom63
+
+        # 20.1 Защита автосоздания Zoom от случайного «встреча» в рассказах
+        check(not _zoom63.wants_zoom("Поднимем этот вопрос на встрече с клиентом. Встреча будет сегодня, надо сделать задачу."),
+              "v0.63.0(public): wants_zoom не срабатывает на рассказ с «встреча» и «сделать» в разных фразах")
+        check(not _zoom63.wants_zoom("Мы уже сделали встречу вчера и обсудили всё."),
+              "v0.63.0(public): wants_zoom не срабатывает на прошедшее время")
+        check(not _zoom63.wants_zoom("Не надо создавать зум на сегодня"),
+              "v0.63.0(public): wants_zoom не срабатывает при отрицании")
+        check(_zoom63.wants_zoom("Сириус, создай зум сейчас")
+              and _zoom63.wants_zoom("Сделай встречу завтра в 15:00")
+              and _zoom63.wants_zoom("Нужен зум на 30 минут"),
+              "v0.63.0(public): wants_zoom срабатывает на явные просьбы создать Zoom")
+
+        # 20.2 Честная быстрая болталка (потолок 4000) и живые фразы закрытия дел
+        llm_test63 = _llm63.LLM("fake-key")
+        check(llm_test63._pick_model("chitchat", think=False)[1] >= 4000,
+              "v0.63.0(public): потолок токенов chitchat >= 4000")
+        check("НИКОГДА не утверждай" in _pr63.CHITCHAT_PROMPT and "НЕ меняешь базу" in _pr63.CHITCHAT_PROMPT,
+              "v0.63.0(public): CHITCHAT_PROMPT запрещает врать про закрытие дел и снятие с контроля")
+        check(all(bool(_pl59._ACTION_HINT_RE.search(p)) for p in (
+            "за пароль не переживай", "сними с контроля эту задачу", "про это не напоминай", "оцениваем в рамках отчёта"
+        )), "v0.63.0(public): _ACTION_HINT_RE ловит живые фразы закрытия/снятия с контроля")
+
+        # 20.3 Формат 2В (3 блока: Просрочено / На сегодня / На эту неделю) и эскалация 11:00
+        st_63 = store_mod.Store(Path(tmp) / "v063.sqlite3")
+        tz_63 = _ZI("Europe/Moscow")
+        cid_63 = -10063001
+        st_63.register_chat(cid_63, "Проект Дельта", "active")
+        st_63.touch_person(601, "olga_cur", "Ольга", private_ok=True)
+        st_63.touch_person(602, "ivan_exec", "Иван", private_ok=True)
+        st_63.touch_person(603, "maria_exec", "Мария", private_ok=True)
+        prof_63 = _proj.register_project(
+            st_63, cid_63, "Проект Дельта", code="delta63", mode=_proj.ACTIVE, curators=["Ольга"],
+        )
+        items_63 = _pi59.ProjectItems(st_63)
+        items_63.create("delta63", title="Запустить кампанию", owner="Иван", due=date(2026, 12, 8),
+                        opened_on=date(2026, 12, 7), details="Ждём финальный макет")
+        items_63.create("delta63", title="Получить доступы", owner="Мария", waiting_for="клиент",
+                        opened_on=date(2026, 12, 4), movement_ts=datetime(2026, 12, 4, 10, 0, tzinfo=tz_63).isoformat())
+        items_63.create("delta63", title="Согласовать условия", owner="Мария", due=date(2026, 12, 9),
+                        opened_on=date(2026, 12, 8))
+        items_63.create("delta63", title="Объединить дашборды", owner="Ольга", due=date(2026, 12, 11),
+                        opened_on=date(2026, 12, 8))
+        items_63.create("delta63", title="Свежее вчерашнее дело", owner="Ольга",
+                        opened_on=date(2026, 12, 8), movement_ts=datetime(2026, 12, 8, 12, 0, tzinfo=tz_63).isoformat())
+        items_63.create("delta63", title="Дальний дедлайн", owner="Ольга", due=date(2026, 12, 18),
+                        opened_on=date(2026, 12, 8))
+
+        md_63, _ = _pl59.render_morning_markdown(st_63, prof_63, date(2026, 12, 9), tz_63)
+        check(md_63 is not None
+              and "**Просрочено**" in md_63 and "**На сегодня**" in md_63 and "**На эту неделю**" in md_63
+              and "🔻 Запустить кампанию (@ivan_exec) — срок прошёл 08.12. Как продвигается?" in md_63
+              and "🔻 Получить доступы (@maria_exec) — ждём ответ с 04.12. Что говорит клиент?" in md_63
+              and "\n·\n" in md_63
+              and "🔸 Согласовать условия (@maria_exec)" in md_63
+              and "🔸 Объединить дашборды (Ольга, до 11.12)" in md_63
+              and "@olga_cur" not in md_63
+              and "Свежее вчерашнее дело" not in md_63 and "Дальний дедлайн" not in md_63
+              and all("**" not in ln for ln in md_63.splitlines() if ln.startswith(("🔻", "🔸"))),
+              f"v0.63.0(public): формат 2В (3 блока, 🔻/🔸, точка, без жирного и шума): {md_63!r}")
+
+        # 20.4 Эскалация 11:00: не дублирует due == today, показывает исполнителя и статус; dm_project_context 2ч
+        esc_sent_63: list[tuple[int, str]] = []
+        class _Out63:
+            modes = SimpleNamespace(get=lambda f: "on")
+            def to(self, feat):
+                class _Ch:
+                    async def send(self, cid, text, **kw):
+                        esc_sent_63.append((cid, text))
+                        return SimpleNamespace(message_id=9100 + len(esc_sent_63))
+                return _Ch()
+
+        asyncio.run(_pl59.tick_all(
+            st_63, _Out63(), owner_id=9001,
+            now=datetime(2026, 12, 9, 11, 0, tzinfo=tz_63), tz=tz_63, slot_override="escalate",
+        ))
+        dm_msgs_63 = [txt for cid, txt in esc_sent_63 if cid == 601]
+        check(len(dm_msgs_63) == 1
+              and "Запустить кампанию (Иван)" in dm_msgs_63[0]
+              and "Ждём финальный макет" in dm_msgs_63[0]
+              and "Получить доступы (Мария)" in dm_msgs_63[0]
+              and "Согласовать условия" not in dm_msgs_63[0],
+              f"v0.63.0(public): эскалация 11:00 без due==today и со статусом/исполнителем: {dm_msgs_63}")
+
+        now_63 = datetime.now(timezone.utc)
+        check(_pl59.dm_project_context(st_63, 601, reply_msg_id=9101, now=now_63 + _td63(hours=8)) == ("delta63", True)
+              and _pl59.dm_project_context(st_63, 601, reply_msg_id=None, now=now_63 + _td63(minutes=25)) == ("delta63", False)
+              and _pl59.dm_project_context(st_63, 601, reply_msg_id=None, now=now_63 + _td63(hours=3)) == (None, False),
+              "v0.63.0(public): dm_project_context работает всегда по Reply и в окне 2 часа без Reply")
+        check(bool(_ans62._EXPLICIT_BOARD_DM_RE.search("что у меня на доске YouGile?"))
+              and not bool(_ans62._EXPLICIT_BOARD_DM_RE.search("зачем ты мне это прислал?")),
+              "v0.63.0(public): _EXPLICIT_BOARD_DM_RE не перехватывает явные вопросы по общей доске")
+        st_63.close()
 
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1

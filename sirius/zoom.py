@@ -160,9 +160,22 @@ class Zoom:
 
 # --- Детерминированный разбор просьбы «создай зум» (без ожидания LLM) ---
 
-_ZOOM_WANT_RE = re.compile(
-    r"\b(?:создай|сделай|подними|организуй|заведи|назначь|кинь|дай)\b[^\n]{0,40}\b(?:зум|zoom|созвон|встреч[уи])\b"
-    r"|\b(?:зум|zoom)\s+(?:сейчас|через\s+\d+|сегодня|завтра|на\s+\d{1,2}[:.]\d{2})\b",
+_ZOOM_CREATE_RE = re.compile(
+    r"(?<!\bне\s)\b(?:созда(?:й|йте|ть|шь|дим)|сдела(?:й|йте|ть|ешь|ем)|"
+    r"подним(?:и|ите|ать)|организ(?:уй|уйте|овать)|завед(?:и|ите|ёшь|ем)|"
+    r"назнач(?:ь|ьте|ить)|постав(?:ь|ьте|ить)|кинь|скинь|дай|открой)\b"
+    r"[^.!?\n]{0,40}\b(?:зум\w*|zoom|созвон|встречу)\b",
+    re.I,
+)
+_ZOOM_EXPLICIT_RE = re.compile(
+    r"\b(?:зум|zoom)\s+(?:сейчас|через\s+\d+|сегодня|завтра|на\s+\d{1,2}[:.]\d{2})\b"
+    r"|\bнуж(?:ен|на)\s+(?:зум|zoom|ссылк\w*\s+на\s+(?:зум|zoom|созвон|встречу))\b"
+    r"|\bссылк\w*\s+на\s+(?:зум|zoom|созвон|встречу)\b",
+    re.I,
+)
+_ZOOM_NEG_RE = re.compile(
+    r"\b(?:не\s+(?:надо|нужно|нужен|создавай|делай|ставь|заводи|поднимай|организуй)|"
+    r"без\s+(?:зума|zoom))\b",
     re.I,
 )
 
@@ -178,7 +191,17 @@ _WEEKDAYS = {
 
 
 def wants_zoom(text: str) -> bool:
-    return bool(_ZOOM_WANT_RE.search(text or ""))
+    """Распознать явную просьбу создать Zoom (без ложных срабатываний на «встреча» в рассказах)."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    for clause in re.split(r"[.!?\n]+", raw):
+        c = clause.strip()
+        if not c or _ZOOM_NEG_RE.search(c):
+            continue
+        if _ZOOM_CREATE_RE.search(c) or _ZOOM_EXPLICIT_RE.search(c):
+            return True
+    return False
 
 
 def parse_zoom_request(text: str, now: datetime) -> dict:

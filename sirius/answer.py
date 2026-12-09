@@ -35,6 +35,10 @@ _LIST_RE = re.compile(
 )
 _ACTIONS_RE = re.compile(r"\n*ACTIONS:\s*(\[.*\])\s*$", re.S)
 _ACTIONS_STREAM_RE = re.compile(r"(?:\n|^)\s*ACTIONS(?::.*)?$", re.S)
+_EXPLICIT_BOARD_DM_RE = re.compile(
+    r"\b(?:yougile|югайл\w*|общ\w+\s+доск\w*|по\s+доске|на\s+доск[еу]|мои\s+задач\w*|мои\s+цел\w*|б[эе]клог\w*)\b",
+    re.I,
+)
 
 
 def _strip_actions_preview(raw_text: str) -> str:
@@ -169,15 +173,27 @@ class Brain:
             await self._reply_self_guide(message, chat_id, question, asker_name, persona, out, placeholder)
             return
 
-        from . import project_items as pi_mod, projects as projects_mod
-        project_prof = None if is_private else projects_mod.profile_by_chat(self.store, chat_id)
+        from . import project_items as pi_mod, project_live as pl_mod, projects as projects_mod
+        dm_project_prof = None
+        if is_private:
+            uid = getattr(getattr(message, "from_user", None), "id", None)
+            reply_msg = getattr(message, "reply_to_message", None)
+            reply_mid = getattr(reply_msg, "message_id", None)
+            dm_code, is_direct_reply = pl_mod.dm_project_context(
+                self.store, uid, reply_msg_id=reply_mid, max_age_hours=2.0,
+            )
+            if dm_code and (is_direct_reply or not _EXPLICIT_BOARD_DM_RE.search(question or "")):
+                dm_project_prof = projects_mod.project_profile(self.store, dm_code)
+            project_prof = dm_project_prof
+        else:
+            project_prof = projects_mod.profile_by_chat(self.store, chat_id)
         plan = await self._prepare(question, asker_name, chat_id)
         if plan.route == "guide" and is_owner and is_private:
             await self._reply_self_guide(message, chat_id, question, asker_name, persona, out, placeholder)
             return
         if plan.route == "guide":
             plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
-        if project_prof and plan.route == "board":
+        if project_prof and (plan.route == "board" or (dm_project_prof and plan.route == "chat")):
             plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
         if plan.route == "chat" and sees_closed and self._is_chat_status_question(question):
             plan = Plan(route="memory", terms=plan.terms, listing=plan.listing, depth=plan.depth)
@@ -194,7 +210,9 @@ class Brain:
                     persona=persona, question=question, asker=asker_name, chat=recent_txt or "пусто"
                 )
                 with llm_mod.purpose("qa:chat"):
-                    reply_md = await self.llm.run(prompt, task_class="chitchat", timeout=60)
+                    reply_md = await self.llm.run(prompt, task_class="chitchat", timeout=60, think=False)
+                    if not (reply_md or "").strip():
+                        reply_md = await self.llm.run(prompt, task_class="chitchat", timeout=60, think=False)
                 if placeholder:
                     await out.to("qa").edit(placeholder, fmt.to_html(reply_md))
                 else:
@@ -298,20 +316,21 @@ class Brain:
                                 ln += f" · статус: {last_note}"
                             p_lines.append(ln)
                         proj_blocks.append("\n".join(p_lines))
+                    proj_cid = project_prof.get("chat_id") if isinstance(project_prof.get("chat_id"), int) else chat_id
                     if hasattr(self.store, "list_reminders"):
                         try:
                             from . import reminders as rem_mod
-                            rems_p = self.store.list_reminders(chat_id=chat_id, status="active")
+                            rems_p = self.store.list_reminders(chat_id=proj_cid, status="active")
                             if rems_p:
                                 r_lines = ["[Активные напоминания в этом чате]"]
                                 for rm in rems_p[:10]:
-                                    sched = rem_mod.format_schedule_ru(rm, self.tz)
+                                    sched = rem_mod.format_schedule_ru(rm, ZoneInfo(self.cfg.timezone))
                                     who_r = f" ({rm['target_name']})" if rm.get("target_name") else ""
                                     r_lines.append(f"• #{rm['id']} · {sched}{who_r} — {(rm.get('text') or '')[:120]}")
                                 proj_blocks.append("\n".join(r_lines))
                         except Exception:
                             pass
-                    recent_p = self.store.recent_messages(chat_id, limit=25)
+                    recent_p = self.store.recent_messages(proj_cid, limit=25)
                     if recent_p:
                         from . import project_live as pl_mod
                         known_p, by_uid_p, by_un_p = pl_mod._people_index(self.store, project_prof["code"])
