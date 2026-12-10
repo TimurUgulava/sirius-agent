@@ -799,7 +799,7 @@ def run_tests() -> int:
         from sirius.boards.base import BoardColumn as _BC62, BoardSnapshot as _BS62, TaskItem as _TI62
         from sirius.boards.none import NullBoardAdapter as _NB62
 
-        check(_ver62 == "0.63.0", f"v0.63.0(public): версия __version__ == 0.63.0 (получено {_ver62})")
+        check(_ver62 == "0.63.3", f"v0.63.3(public): версия __version__ == 0.63.3 (получено {_ver62})")
 
         # 19.1 Спокойный тон в день срока и при просрочке
         q_due_today = _pl59._item_question(
@@ -996,6 +996,50 @@ def run_tests() -> int:
               and not bool(_ans62._EXPLICIT_BOARD_DM_RE.search("зачем ты мне это прислал?")),
               "v0.63.0(public): _EXPLICIT_BOARD_DM_RE не перехватывает явные вопросы по общей доске")
         st_63.close()
+
+    # 21. v0.63.2: кликабельные ссылки в Rich Messages + Markdown-ссылки в HTML + маршрут отчётов
+    class _FakeRichUrl632:
+        type = "url"
+        def __init__(self, text, url):
+            self.text = text
+            self.url = url
+
+    class _FakeRichCode632:
+        type = "code"
+        def __init__(self, text):
+            self.text = text
+
+    orig_url_632 = rich.RichTextUrl
+    orig_code_632 = getattr(rich, "RichTextCode", None)
+    if orig_url_632 is None:
+        rich.RichTextUrl = _FakeRichUrl632
+    if orig_code_632 is None:
+        rich.RichTextCode = _FakeRichCode632
+    try:
+        r_bare = rich.inline("Посадка: https://example.org/landing — рабочая.")
+        u_bare = [x for x in r_bare if getattr(x, "url", None)]
+        check(len(u_bare) == 1 and u_bare[0].url == "https://example.org/landing",
+              f"v0.63.2(public): голый URL превращается в RichTextUrl: {r_bare}")
+        r_tail = rich.inline("См. (https://example.org/a_(b)).")
+        u_tail = [x for x in r_tail if getattr(x, "url", None)]
+        check(len(u_tail) == 1 and u_tail[0].url == "https://example.org/a_(b)" and r_tail[-1] == ").",
+              f"v0.63.2(public): хвостовая пунктуация и лишняя скобка отделяются от URL: {r_tail}")
+        r_code = rich.inline("Код: `https://example.org/raw`")
+        check(not any(getattr(x, "url", None) for x in r_code),
+              "v0.63.2(public): URL внутри кода не превращается в ссылку")
+        r_md = rich.inline("Вот [документация](https://example.org/docs).")
+        u_md = [x for x in r_md if getattr(x, "url", None)]
+        check(len(u_md) == 1 and u_md[0].url == "https://example.org/docs" and u_md[0].text == "документация",
+              f"v0.63.2(public): Markdown-ссылка превращается в RichTextUrl: {r_md}")
+    finally:
+        rich.RichTextUrl = orig_url_632
+        if orig_code_632 is None:
+            delattr(rich, "RichTextCode")
+    h_md = fmt.to_html("Смотри [документацию **API**](https://example.org/a__b__c)!")
+    check('<a href="https://example.org/a__b__c">документацию <b>API</b></a>' in h_md and "<u>" not in h_md,
+          f"v0.63.2(public): fmt.to_html сохраняет Markdown-ссылку и не портит __ в URL: {h_md}")
+    check("результат" in prompts.PREP_PROMPT.lower(),
+          "v0.63.2(public): PREP_PROMPT направляет отчёты о результате на доску")
 
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1

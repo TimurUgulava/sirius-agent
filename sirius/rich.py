@@ -22,8 +22,13 @@ try:
         RichTextMarked,
         RichTextUnderline,
     )
+    try:
+        from aiogram.types import RichTextUrl
+    except ImportError:
+        RichTextUrl = None
     AVAILABLE = True
 except ImportError:
+    RichTextUrl = None
     AVAILABLE = False
 
 LIMIT = 30000
@@ -31,21 +36,70 @@ MAX_BLOCKS = 200
 SPACER = "⠀"  # пустой абзац: соседние блоки Telegram Rich ставит вплотную
 
 _INLINE = re.compile(
+    r"`([^`\n]+)`"
+    r"|\[([^\]\n]+)\]\((https?://[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\)"
+    r"|\*\*(.+?)\*\*"
+    r"|(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)"
+    r"|==(.+?)=="
+    r"|__(.+?)__"
+    r"|(https?://[^\s<>\"«»]+)",
+    re.S,
+)
+_MD_LINK_PLAIN = re.compile(
+    r"\[([^\]\n]+)\]\((https?://[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*)\)"
+)
+_INLINE_PLAIN = re.compile(
     r"\*\*(.+?)\*\*|(?<!\w)\*(?!\s)(.+?)(?<!\s)\*(?!\w)|`([^`\n]+)`"
     r"|==(.+?)==|__(.+?)__",
     re.S,
 )
+_URL_TRAIL_CHARS = set(".,;:!?»\"'…")
+_BRACKET_PAIRS = {")": "(", "]": "[", "}": "{"}
 _HEADING = re.compile(r"^(?P<lead>[^\w\s*]{0,3}\s*)\*\*(?P<t>[^*\n]{2,160})\*\*\s*$")
 _BULLET = re.compile(r"^(?P<indent>\s*)(?:[▪•\-–—*]|↳)\s+(?P<t>.+)$")
 _NUMBERED = re.compile(r"^(?P<indent>\s*)(?P<n>\d{1,3})[.)]\s+(?P<t>.+)$")
 _DIVIDER = re.compile(r"^\s*(?:-{3,}|—{3,}|_{3,}|\*{3,})\s*$")
 
 
+def _split_url_tail(raw_url: str) -> tuple[str, str]:
+    url = raw_url
+    tail = ""
+    while url:
+        ch = url[-1]
+        if ch in _URL_TRAIL_CHARS:
+            tail = ch + tail
+            url = url[:-1]
+        elif ch in _BRACKET_PAIRS and url.count(ch) > url.count(_BRACKET_PAIRS[ch]):
+            tail = ch + tail
+            url = url[:-1]
+        else:
+            break
+    return url, tail
+
+
+def _is_valid_http_url(url: str) -> bool:
+    idx = url.find("://")
+    return idx > 0 and len(url) - (idx + 3) >= 3
+
+
+def _append_str(parts: list, s: str) -> None:
+    if not s:
+        return
+    if parts and isinstance(parts[-1], str):
+        parts[-1] += s
+    else:
+        parts.append(s)
+
+
 def plain(text: str) -> str:
     """Убирает markdown-разметку для промежуточных правок стриминга."""
-    out = text or ""
+    out = _MD_LINK_PLAIN.sub(
+        lambda m: m.group(2) if m.group(1).strip() == m.group(2).strip()
+        else f"{m.group(1)} ({m.group(2)})",
+        text or "",
+    )
     for _ in range(3):
-        new = _INLINE.sub(lambda m: next(g for g in m.groups() if g is not None), out)
+        new = _INLINE_PLAIN.sub(lambda m: next(g for g in m.groups() if g is not None), out)
         if new == out:
             break
         out = new
@@ -55,27 +109,43 @@ def plain(text: str) -> str:
 
 
 def inline(text: str):
-    if not AVAILABLE:
+    if not AVAILABLE and RichTextUrl is None:
         return text
     text = fmt.under_words(names.brand(text or ""))
     parts: list = []
     pos = 0
     for m in _INLINE.finditer(text):
         if m.start() > pos:
-            parts.append(text[pos:m.start()])
+            _append_str(parts, text[pos:m.start()])
         if m.group(1) is not None:
-            parts.append(RichTextBold(text=inline(m.group(1))))
+            parts.append(RichTextCode(text=m.group(1)))
         elif m.group(2) is not None:
-            parts.append(RichTextItalic(text=inline(m.group(2))))
-        elif m.group(3) is not None:
-            parts.append(RichTextCode(text=m.group(3)))
+            label, url = m.group(2), m.group(3)
+            if RichTextUrl is not None and _is_valid_http_url(url):
+                parts.append(RichTextUrl(text=inline(label), url=url))
+            elif label.strip() == url.strip():
+                _append_str(parts, url)
+            else:
+                _append_str(parts, f"{label} ({url})")
         elif m.group(4) is not None:
-            parts.append(RichTextMarked(text=inline(m.group(4))))
+            parts.append(RichTextBold(text=inline(m.group(4))))
         elif m.group(5) is not None:
-            parts.append(RichTextUnderline(text=inline(m.group(5))))
+            parts.append(RichTextItalic(text=inline(m.group(5))))
+        elif m.group(6) is not None:
+            parts.append(RichTextMarked(text=inline(m.group(6))))
+        elif m.group(7) is not None:
+            parts.append(RichTextUnderline(text=inline(m.group(7))))
+        else:
+            url, tail = _split_url_tail(m.group(8))
+            if RichTextUrl is not None and _is_valid_http_url(url):
+                parts.append(RichTextUrl(text=url, url=url))
+            else:
+                _append_str(parts, url)
+            if tail:
+                _append_str(parts, tail)
         pos = m.end()
     if pos < len(text):
-        parts.append(text[pos:])
+        _append_str(parts, text[pos:])
     if not parts:
         return ""
     return parts[0] if len(parts) == 1 and isinstance(parts[0], str) else parts
