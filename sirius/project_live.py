@@ -127,7 +127,8 @@ _SYNC_PROMPT = """Ты ассистент проектного менеджме�
 
 ПРАВИЛА:
 1. Создавай дело (`create`) только для явных незакрытых задач, договорённостей, дедлайнов или ожиданий клиента/подрядчика.
-2. НЕ создавай дело для уже завершённых/согласованных этапов (например: «сходится», «проверила, всё верно» — если такое дело уже открыто, ОБЯЗАТЕЛЬНО закрой его через `close`, а не просто добавляй заметку).
+2. НЕ ЗАДАЧА (обсуждение в моменте / гипотеза / микродеталь): не создавай дела из сиюминутных рабочих уточнений по ходу текущей задачи («ставить один вариант или два? — один — ок»), из размышлений вслух и гипотез («думаю, может, провести тест…»), из попутных ремарок при передаче доступов/паролей и если в следующих сообщениях этого же блока результат уже виден; если для принятого дела названа будущая дата проверки — обязательно заполняй `due` или `snooze_until`.
+3. НЕ создавай дело для уже завершённых/согласованных этапов (например: «сходится», «проверила, всё верно» — если такое дело уже открыто, ОБЯЗАТЕЛЬНО закрой его через `close`, а не просто добавляй заметку).
 3. НЕ создавай дела из болтовни, приветствий, благодарностей, просьб к боту поставить/отменить напоминание и обсуждения настроек бота. Если в открытых делах висит «настроить/поставить напоминание ...», а в блоке «АКТИВНЫЕ НАПОМИНАНИЯ В ЭТОМ ЧАТЕ» такой будильник уже стоит — ОБЯЗАТЕЛЬНО закрой это дело через `close`. НО если участник сообщает статус, сдвиг, паузу или уточнение по делу — ОБЯЗАТЕЛЬНО обнови соответствующее дело через `update` (или `close`/`create`).
 4. НЕ дублируй открытые дела — если в чате уточнили формулировку, статус или ожидание по уже открытой теме, используй `update` (включая `title`, если название устарело по смыслу), а НЕ создавай дубль через `create`.
 5. ХРОНОЛОГИЯ И ВРЕМЯ: более позднее уточнение главнее; НИКОГДА не превращай будущее время («раскидаю», «отправлю», «посмотрит») в прошедшее («раскидал», «отправила», «посмотрела»); НЕ предлагай `update`, если суть уже записана в деле.
@@ -852,12 +853,14 @@ def _overdue_reason(item: dict, today: date, tz) -> str:
     mv = _movement_date(item, tz)
     if (today - mv).days > STALE_DAYS:
         return f"последнее движение {mv:%d.%m}. Ещё актуально?"
-    if due and due < today:
-        return f"срок прошёл {due:%d.%m}. Как продвигается?"
     waiting = (item.get("waiting_for") or "").casefold()
     if waiting.startswith(("клиент", "подрядчик")):
         who = "подрядчик" if waiting.startswith("подрядчик") else "клиент"
+        if due and due < today:
+            return f"срок прошёл {due:%d.%m}, ждём ответ с {mv:%d.%m}. Что говорит {who}?"
         return f"ждём ответ с {mv:%d.%m}. Что говорит {who}?"
+    if due and due < today:
+        return f"срок прошёл {due:%d.%m}. Как продвигается?"
     return f"без движения с {mv:%d.%m}. Как продвигается?"
 
 
@@ -925,9 +928,10 @@ def render_morning_markdown(
         days_quiet = _workdays_between(mv + timedelta(days=1), today)
         is_ext = (item.get("waiting_for") or "").casefold().startswith(("клиент", "подрядчик"))
         is_stale_old = (today - mv).days > STALE_DAYS
+        is_due_overdue = bool(due and due < today) and (not is_ext or is_stale_old or days_quiet >= 3)
         is_no_due_stale = (not due) and (days_quiet >= 3 if is_ext else days_quiet >= 2)
 
-        if (due and due < today) or is_stale_old or is_no_due_stale:
+        if is_due_overdue or is_stale_old or is_no_due_stale:
             who_part = f" ({contact_tag})" if contact_tag else ""
             reason = absent_prefix + _overdue_reason(item, today, tz)
             overdue_items.append((item, f"🔻 {item['title']}{who_part} — {reason}"))
@@ -981,7 +985,7 @@ async def notify_curator(store, out, owner_id: int, prof: dict,
         return "no_dm"
     proj_title = projects_mod.display_title(prof)
     code = prof.get("code") or ""
-    full_body = f"<b>Проект «{html.escape(proj_title)}»</b>\n\n{html.escape(body)}"
+    full_body = f"<b>Проект «{html.escape(proj_title)}»</b> (список дел из чата проекта, не доска задач)\n\n{html.escape(body)}"
     try:
         msg = await out.to(FEATURE).send(uid, full_body, parse_mode="HTML")
     except Exception as exc:
@@ -1060,38 +1064,53 @@ async def tick_all(store, out, owner_id: int, now: datetime, tz, *,
 
         elif slot == "escalate":
             open_rows = items.list(code, status="open")
-            stale: list[tuple[str, dict]] = []
+            stale: list[tuple[str, str, dict]] = []
             pairs = []
+            reasons_seen: list[str] = []
             for r in open_rows:
                 if is_item_snoozed(store, code, r["id"], today):
                     continue
                 mv = _movement_date(r, tz)
+                if mv >= today:
+                    continue
                 if (today - mv).days > STALE_DAYS:
                     continue
                 due = r.get("due")
                 days_quiet = _workdays_between(mv + timedelta(days=1), today)
                 is_ext = (r.get("waiting_for") or "").casefold().startswith(("клиент", "подрядчик"))
-                due_now = bool(due and due < today_iso)
-                overdue_followup = days_quiet >= 3 if is_ext else (not due and days_quiet >= 2)
-                if due_now or overdue_followup:
+                due_now = bool(due and due < today_iso and not is_ext)
+                ext_wait = bool(is_ext and days_quiet >= 3)
+                quiet_now = bool(not is_ext and not due and days_quiet >= 2)
+                if due_now or ext_wait or quiet_now:
                     esc_key = f"project_live:esc:{code}:{r['id']}:{r['revision']}"
-                    if not store.kv_get(esc_key):
-                        stale.append((esc_key, r))
+                    day_key = f"project_live:esc_day:{code}:{r['id']}:{today_iso}"
+                    if not store.kv_get(esc_key) and not store.kv_get(day_key):
+                        stale.append((esc_key, day_key, r))
                         pairs.append([int(r["id"]), int(r["revision"])])
+                        if due_now and "просроченные дела" not in reasons_seen:
+                            reasons_seen.append("просроченные дела")
+                        if ext_wait and "дела в ожидании клиента/подрядчика ≥3 р.д." not in reasons_seen:
+                            reasons_seen.append("дела в ожидании клиента/подрядчика ≥3 р.д.")
+                        if quiet_now and "дела без движения ≥2 р.д." not in reasons_seen:
+                            reasons_seen.append("дела без движения ≥2 р.д.")
             if not stale:
                 continue
-            body = "По проекту есть просроченные дела или без движения ≥2 рабочих дня. Подключишься?\n\n" + "\n".join(
-                _format_escalation_line(r) for _, r in stale
+            reason_line = ", ".join(reasons_seen) or "дела, требующие внимания"
+            body = (
+                f"По списку чата проекта есть {reason_line}. Подключишься?\n\n"
+                + "\n".join(_format_escalation_line(r) for _, _, r in stale)
+                + "\n\nОтветь прямо здесь словами (это дела из чата проекта, не общая доска) — обновлю список."
             )
             for curator in prof.get("curators") or ():
                 receipt = await notify_curator(
                     store, out, owner_id, prof, curator, body,
-                    reason="срок или нет движения по делам ≥2 рабочих дня",
+                    reason=reason_line,
                     context_pairs=pairs, tz=tz,
                 )
                 if receipt.startswith("sent:"):
-                    for esc_key, _ in stale:
+                    for esc_key, day_key, _ in stale:
                         store.kv_set(esc_key, receipt)
+                        store.kv_set(day_key, receipt)
                     results.append(f"{code}:escalate:{curator}")
     return results
 

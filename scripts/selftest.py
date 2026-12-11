@@ -939,7 +939,8 @@ def run_tests() -> int:
         )
         items_63 = _pi59.ProjectItems(st_63)
         items_63.create("delta63", title="Запустить кампанию", owner="Иван", due=date(2026, 12, 8),
-                        opened_on=date(2026, 12, 7), details="Ждём финальный макет")
+                        opened_on=date(2026, 12, 7), details="Ждём финальный макет",
+                        movement_ts=datetime(2026, 12, 7, 10, 0, tzinfo=tz_63).isoformat())
         items_63.create("delta63", title="Получить доступы", owner="Мария", waiting_for="клиент",
                         opened_on=date(2026, 12, 4), movement_ts=datetime(2026, 12, 4, 10, 0, tzinfo=tz_63).isoformat())
         items_63.create("delta63", title="Согласовать условия", owner="Мария", due=date(2026, 12, 9),
@@ -1040,6 +1041,52 @@ def run_tests() -> int:
           f"v0.63.2(public): fmt.to_html сохраняет Markdown-ссылку и не портит __ в URL: {h_md}")
     check("результат" in prompts.PREP_PROMPT.lower(),
           "v0.63.2(public): PREP_PROMPT направляет отчёты о результате на доску")
+
+    # 22. v0.65.0: 3-е лицо vs прямое обращение, деэскалация тона, умные эскалации и фильтр обсуждений
+    import bot.main as _bot_main65
+    for third in (
+        "Сириус не заводит задачи после созвона",
+        "Сириус вчера прислал странное сообщение",
+        "Сириус — это наш ассистент",
+        "Сириус сам подхватит",
+    ):
+        m_hit, _ = _bot_main65._mentioned_bot(third, "testbot", "Сириус")
+        check(not m_hit, f"v0.65.0(public): 3-е лицо не считается обращением: {third!r}")
+    for direct in (
+        "Сириус, что по доске?",
+        "Сириус создай зум на 15:00",
+        "Сириус на меня стоят задачи?",
+        "Привет, Сириус, покажи задачи",
+    ):
+        m_hit, _ = _bot_main65._mentioned_bot(direct, "testbot", "Сириус")
+        check(m_hit, f"v0.65.0(public): прямое обращение работает: {direct!r}")
+    from sirius.team_profile import TeamProfile as _TP65
+    p65 = prompts.build_persona(_TP65(bot_name="Сириус", team_name="Команда"))
+    check("РАЗДРАЖЕНИЕ НА БОТА" in p65 and "не могу её найти" in prompts.PREP_PROMPT,
+          "v0.65.0(public): build_persona содержит деэскалацию, а PREP_PROMPT — продолжения в личке")
+    check("НЕ ЗАДАЧА (обсуждение в моменте" in _pl59._SYNC_PROMPT,
+          "v0.65.0(public): _SYNC_PROMPT содержит фильтр обсуждений в моменте")
+    with tempfile.TemporaryDirectory() as d65:
+        st_65 = store_mod.Store(Path(d65) / "s65.sqlite3")
+        tz_65 = _ZI("Europe/Moscow")
+        cid_65 = -10099965
+        st_65.register_chat(cid_65, "Проект Гамма", "active")
+        st_65.touch_person(651, "elena_lead", "Елена", private_ok=True)
+        prof_65 = _proj.register_project(st_65, cid_65, "Проект Гамма", code="gamma65", mode=_proj.ACTIVE, curators=["Елена"])
+        items_65 = _pi59.ProjectItems(st_65)
+        items_65.create(
+            "gamma65", title="Согласовать макет", owner="Олег",
+            due=date(2026, 12, 8), waiting_for="клиент",
+            opened_on=date(2026, 12, 9),
+            movement_ts=datetime(2026, 12, 9, 12, 0, tzinfo=tz_65).isoformat(),
+        )
+        md_early, _ = _pl59.render_morning_markdown(st_65, prof_65, date(2026, 12, 10), tz_65, include_all=False)
+        check(not md_early or "Согласовать макет" not in md_early,
+              f"v0.65.0(public): просрочка с ожиданием клиента со вчера не дёргает чат на следующее утро: {md_early!r}")
+        md_3d, _ = _pl59.render_morning_markdown(st_65, prof_65, date(2026, 12, 14), tz_65, include_all=False)
+        check(md_3d and "Согласовать макет" in md_3d and "Что говорит клиент?" in md_3d,
+              f"v0.65.0(public): через 3 р.д. просроченное ожидание клиента спрашивает мягко: {md_3d!r}")
+        st_65.close()
 
     print(f"✅ Пройдено проверок: {passed}, провалено: {failed}")
     return 0 if failed == 0 else 1

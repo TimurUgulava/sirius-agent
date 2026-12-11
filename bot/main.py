@@ -123,6 +123,29 @@ def _user_display(user) -> str:
     return names.canon(full or user.username or str(user.id))
 
 
+_DIRECT_BOT_START_RE = re.compile(
+    r"^(?:ты\b|тебе\b|тебя\b|что\b|кто\b|где\b|когда\b|каки[ех]\b|какой\b|какая\b|"
+    r"сколько\b|почему\b|зачем\b|как\b|куда\b|на\s+меня\b|покаж\w*|создай\w*|сделай\w*|"
+    r"закрой\w*|открой\w*|напиш\w*|пришл\w*|найд\w*|добав\w*|убер\w*|удал\w*|перенес\w*|"
+    r"постав\w*|смен\w*|обнов\w*|запомн\w*|напомн\w*|помог\w*|скаж\w*|подскаж\w*|"
+    r"расскаж\w*|дай\w*|скин\w*|провер\w*|завед\w*|поправ\w*|исправ\w*|отмен\w*|help\b)",
+    re.I,
+)
+_THIRD_PERSON_BOT_RE = re.compile(
+    r"^(?:(?:не|уже|ещ[её]|сам|тоже|вчера|сегодня|утром|вечером|ночью|только|пока|вообще|"
+    r"просто|всегда|снова|вроде|кажется|сейчас|по\s+идее)\s+){0,3}(?:"
+    r"(?:умеет|может|будет|должен|готов|прав|нужен|стал|начал|перестал|работает|знает|"
+    r"видит|понимает|помнит|молчит|пишет|шл[её]т|отвечает|заводит|созда[её]т|закрывает|"
+    r"напоминает|глючит|тупит|висит|сходит|просит|бер[её]т|вед[её]т|думает|ищет|"
+    r"подхватит|сделает|закроет|пришл[её]т|напишет|найд[её]т|ответит|поможет|"
+    r"сказал|прислал|забыл|закрыл|удалил|написал|сделал|ответил|понял|сломал\w*|завис\w*|"
+    r"глючил|пообещал|подхватил|создал|зав[её]л|вспомнил|перепутал|обозначает|считает)\b"
+    r"|[а-яё]{3,}(?:ет|ёт|ит|ется|ётся|ится)\b)",
+    re.I,
+)
+_THIRD_PERSON_DASH_RE = re.compile(r"^(?:это|наш|мой|твой|бот|ассистент|агент|программа|сервис)\b", re.I)
+
+
 def _mentioned_bot(text: str, bot_username: str, bot_name: str) -> tuple[bool, str]:
     raw = (text or "").strip()
     if not raw:
@@ -130,9 +153,18 @@ def _mentioned_bot(text: str, bot_username: str, bot_name: str) -> tuple[bool, s
     if bot_username and f"@{bot_username.lower()}" in raw.lower():
         cleaned = re.sub(rf"@{re.escape(bot_username)}\b", "", raw, flags=re.I).strip(" ,:—–-")
         return True, cleaned or raw
-    m = re.match(rf"^\s*{re.escape(bot_name)}\b[,:\s—–-]*(.*)$", raw, flags=re.I | re.S)
+    m = re.match(
+        rf"^\s*(?P<lead>эй|слушай|привет|ок|окей)?[\s,]*{re.escape(bot_name)}\b(?P<sep>[\s,!.:—–-]*)(?P<rest>.*)$",
+        raw, flags=re.I | re.S,
+    )
     if m:
-        return True, (m.group(1).strip() or raw)
+        sep = m.group("sep") or ""
+        rest = (m.group("rest") or "").strip()
+        if rest and not m.group("lead") and not any(c in sep for c in (",", ":", "!")):
+            if not _DIRECT_BOT_START_RE.match(rest):
+                if (("—" in sep or "-" in sep or "–" in sep) and _THIRD_PERSON_DASH_RE.match(rest)) or _THIRD_PERSON_BOT_RE.match(rest):
+                    return False, raw
+        return True, (rest or raw)
     return False, raw
 
 
